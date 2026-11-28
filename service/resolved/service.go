@@ -39,6 +39,10 @@ type Service struct {
 	logger               log.ContextLogger
 	network              adapter.NetworkManager
 	dnsRouter            adapter.DNSRouter
+	dnsTransportManager  adapter.DNSTransportManager
+	disableDBus          bool
+	dnsServer            string
+	dnsTransport         adapter.DNSTransport
 	listener             *listener.Listener
 	systemBus            *dbus.Conn
 	linkAccess           sync.RWMutex
@@ -60,12 +64,15 @@ type TransportLink struct {
 
 func NewService(ctx context.Context, logger log.ContextLogger, tag string, options option.ResolvedServiceOptions) (adapter.Service, error) {
 	inbound := &Service{
-		Adapter:   boxService.NewAdapter(C.TypeResolved, tag),
-		ctx:       ctx,
-		logger:    logger,
-		network:   service.FromContext[adapter.NetworkManager](ctx),
-		dnsRouter: service.FromContext[adapter.DNSRouter](ctx),
-		links:     make(map[int32]*TransportLink),
+		Adapter:             boxService.NewAdapter(C.TypeResolved, tag),
+		ctx:                 ctx,
+		logger:              logger,
+		network:             service.FromContext[adapter.NetworkManager](ctx),
+		dnsRouter:           service.FromContext[adapter.DNSRouter](ctx),
+		dnsTransportManager: service.FromContext[adapter.DNSTransportManager](ctx),
+		disableDBus:         options.DisableDBus,
+		dnsServer:           options.DNSServer,
+		links:               make(map[int32]*TransportLink),
 	}
 	inbound.listener = listener.New(listener.Options{
 		Context:                  ctx,
@@ -82,44 +89,53 @@ func NewService(ctx context.Context, logger log.ContextLogger, tag string, optio
 func (i *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	switch stage {
 	case adapter.StartStateInitialize:
-		inboundManager := service.FromContext[adapter.ServiceManager](i.ctx)
-		for _, transport := range inboundManager.Services() {
-			if transport.Type() == C.TypeResolved && transport != i {
-				return E.New("multiple resolved service are not supported")
+		if !i.disableDBus {
+			inboundManager := service.FromContext[adapter.ServiceManager](i.ctx)
+			for _, transport := range inboundManager.Services() {
+				if other, ok := transport.(*Service); ok && other != i && !other.disableDBus {
+					return E.New("multiple resolved service with D-Bus enabled are not supported")
+				}
 			}
+			systemBus, err := dbus.SystemBus()
+			if err != nil {
+				return err
+			}
+			scope.Add(systemBus.Close)
+			i.systemBus = systemBus
+			err = systemBus.Export((*resolve1Manager)(i), "/org/freedesktop/resolve1", "org.freedesktop.resolve1.Manager")
+			if err != nil {
+				return err
+			}
+			reply, err := systemBus.RequestName("org.freedesktop.resolve1", dbus.NameFlagDoNotQueue)
+			if err != nil {
+				return err
+			}
+			scope.Add(func() error {
+				_, releaseErr := systemBus.ReleaseName("org.freedesktop.resolve1")
+				return releaseErr
+			})
+			switch reply {
+			case dbus.RequestNameReplyPrimaryOwner:
+			case dbus.RequestNameReplyExists:
+				return E.New("D-Bus object already exists, maybe real resolved is running")
+			default:
+				return E.New("unknown request name reply: ", reply)
+			}
+			networkMonitor := i.network.NetworkMonitor()
+			networkUpdateCallback := networkMonitor.RegisterCallback(i.onNetworkUpdate)
+			scope.Add(func() error {
+				networkMonitor.UnregisterCallback(networkUpdateCallback)
+				return nil
+			})
 		}
-		systemBus, err := dbus.SystemBus()
-		if err != nil {
-			return err
-		}
-		scope.Add(systemBus.Close)
-		i.systemBus = systemBus
-		err = systemBus.Export((*resolve1Manager)(i), "/org/freedesktop/resolve1", "org.freedesktop.resolve1.Manager")
-		if err != nil {
-			return err
-		}
-		reply, err := systemBus.RequestName("org.freedesktop.resolve1", dbus.NameFlagDoNotQueue)
-		if err != nil {
-			return err
-		}
-		scope.Add(func() error {
-			_, releaseErr := systemBus.ReleaseName("org.freedesktop.resolve1")
-			return releaseErr
-		})
-		switch reply {
-		case dbus.RequestNameReplyPrimaryOwner:
-		case dbus.RequestNameReplyExists:
-			return E.New("D-Bus object already exists, maybe real resolved is running")
-		default:
-			return E.New("unknown request name reply: ", reply)
-		}
-		networkMonitor := i.network.NetworkMonitor()
-		networkUpdateCallback := networkMonitor.RegisterCallback(i.onNetworkUpdate)
-		scope.Add(func() error {
-			networkMonitor.UnregisterCallback(networkUpdateCallback)
-			return nil
-		})
 	case adapter.StartStateStart:
+		if i.dnsServer != "" {
+			dnsTransport, loaded := i.dnsTransportManager.Transport(i.dnsServer)
+			if !loaded {
+				return E.New("DNS server not found: ", i.dnsServer)
+			}
+			i.dnsTransport = dnsTransport
+		}
 		err := i.listener.Start()
 		if err != nil {
 			return err
@@ -129,13 +145,23 @@ func (i *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	return nil
 }
 
+func (i *Service) queryOptions() adapter.DNSQueryOptions {
+	if i.dnsTransport != nil {
+		return adapter.DNSQueryOptions{
+			Transport: i.dnsTransport,
+		}
+	}
+	return adapter.DNSQueryOptions{}
+}
+
 func (i *Service) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	metadata.Inbound = i.Tag()
 	metadata.InboundType = i.Type()
 	metadata.Destination = M.Socksaddr{}
+	queryOptions := i.queryOptions()
 	for {
 		conn.SetReadDeadline(time.Now().Add(C.DNSTimeout))
-		err := dnsOutbound.HandleStreamDNSRequest(ctx, i.dnsRouter, conn, metadata)
+		err := dnsOutbound.HandleStreamDNSRequestWithOptions(ctx, i.dnsRouter, conn, metadata, queryOptions)
 		if err != nil {
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			return
@@ -166,7 +192,7 @@ func (i *Service) exchangePacket0(ctx context.Context, buffer *buf.Buffer, oob [
 	metadata.Source = source
 	metadata.InboundType = i.Type()
 	metadata.Inbound = i.Tag()
-	response, err := i.dnsRouter.Exchange(adapter.WithContext(ctx, &metadata), &message, adapter.DNSQueryOptions{})
+	response, err := i.dnsRouter.Exchange(adapter.WithContext(ctx, &metadata), &message, i.queryOptions())
 	if err != nil {
 		return err
 	}

@@ -20,6 +20,10 @@ import (
 )
 
 func HandleStreamDNSRequest(ctx context.Context, router adapter.DNSRouter, conn net.Conn, metadata adapter.InboundContext) error {
+	return HandleStreamDNSRequestWithOptions(ctx, router, conn, metadata, adapter.DNSQueryOptions{})
+}
+
+func HandleStreamDNSRequestWithOptions(ctx context.Context, router adapter.DNSRouter, conn net.Conn, metadata adapter.InboundContext, options adapter.DNSQueryOptions) error {
 	var queryLength uint16
 	err := binary.Read(conn, binary.BigEndian, &queryLength)
 	if err != nil {
@@ -40,7 +44,7 @@ func HandleStreamDNSRequest(ctx context.Context, router adapter.DNSRouter, conn 
 		return err
 	}
 	metadataInQuery := metadata
-	router.ExchangeAsync(adapter.WithContext(ctx, &metadataInQuery), &message, adapter.DNSQueryOptions{}, func(response *mDNS.Msg, err error) {
+	router.ExchangeAsync(adapter.WithContext(ctx, &metadataInQuery), &message, options, func(response *mDNS.Msg, err error) {
 		if err != nil {
 			conn.Close()
 			return

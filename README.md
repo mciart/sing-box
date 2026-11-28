@@ -10,7 +10,7 @@ https://sing-box.sagernet.org
 
 ## 与原版 sing-box 的差异
 
-这一支基于 v1.14.4。运行时和原版不同的地方有协议嗅探、urltest 选择、ACME 申请时临时放行 HTTP-01 端口，以及发布时用的编译流程。
+这一支基于 v1.14.4。运行时和原版不同的地方有协议嗅探、urltest 选择、ACME 申请时临时放行 HTTP-01 端口、resolved 服务多开与指定 DNS 出口，以及发布时用的编译流程。
 
 ### 协议嗅探
 
@@ -68,6 +68,56 @@ ACME certificate provider 增加 `open_firewall`。为 `true` 时，HTTP-01 质�
 
 DNS-01，或 `disable_http_challenge` 为 true 时，不插规则。需要 root 或 `CAP_NET_ADMIN`。插规则失败只记日志，证书申请继续。质询过程中执行 `nft -f /etc/nftables.conf` 会 `flush table inet filter`，临时规则会被清掉。
 
+### Resolved 服务
+
+`resolved` 服务新增两个可选字段：`disable_dbus` 和 `dns_server`。
+
+- `disable_dbus`：默认 `false`。设为 `true` 时不注册 D-Bus `org.freedesktop.resolve1`，只启动 UDP/TCP 监听，允许在同一个配置文件中配置多个 `resolved` 服务监听不同 IP 或端口。同一时刻仍只允许最多一个未禁用 D-Bus 的 `resolved` 服务。
+- `dns_server`：指定该 `resolved` 服务使用的 DNS 服务器 `tag`。不填时走默认配置文件的 `dns.rules` 和 `dns.final`；填写后 UDP 和 TCP 查询都会直接走指定的 DNS 服务器。
+
+```json
+{
+  "services": [
+    {
+      "type": "resolved",
+      "tag": "resolved-default",
+      "listen": "127.0.0.53",
+      "listen_port": 53
+    },
+    {
+      "type": "resolved",
+      "tag": "resolved-out-1",
+      "listen": "127.0.0.53",
+      "listen_port": 5301,
+      "disable_dbus": true,
+      "dns_server": "dns-out-1"
+    },
+    {
+      "type": "resolved",
+      "tag": "resolved-out-2",
+      "listen": "127.0.0.53",
+      "listen_port": 5302,
+      "disable_dbus": true,
+      "dns_server": "dns-out-2"
+    }
+  ]
+}
+```
+
+配合 Linux nftables 可以做到对外同一端口（例如 `53`），按不同的 `meta mark` 分流到不同 `resolved` 服务：
+
+```nft
+table inet dns_route {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        meta mark 0x1 udp dport 53 redirect to :5301
+        meta mark 0x1 tcp dport 53 redirect to :5301
+        meta mark 0x2 udp dport 53 redirect to :5302
+        meta mark 0x2 tcp dport 53 redirect to :5302
+    }
+}
+```
+
 ### 发布
 
 版本号使用 `v1.14.4-mciart-N`。`N` 从 0 开始，每发布一次加 1。开发分支固定叫 `v1.14.4-mciart`，不跟随这个序号改名。
@@ -77,6 +127,7 @@ DNS-01，或 `disable_http_challenge` 为 true 时，不插规则。需要 root 
 - `v1.14.4-mciart-0`：Minecraft 与泰拉瑞亚探测。
 - `v1.14.4-mciart-1`：在上一版上加入 TCP、UDP、ICMP 共用一次选择的 urltest。
 - `v1.14.4-mciart-2`：申请 ACME 证书时，在已有的 filter input 链临时放行 HTTP-01 端口。
+- `v1.14.4-mciart-3`：支持配置多个 resolved 服务（`disable_dbus`）并可选指定 `dns_server` 出口。
 
 打上 `v*` 标签后，`.github/workflows/release.yml` 交叉编译 sing-box 本体并发布到 GitHub Releases。编译标签使用 `release/DEFAULT_BUILD_TAGS_OTHERS`，关闭 CGO，不包含 naive outbound。程序里的版本号取自标签名。
 

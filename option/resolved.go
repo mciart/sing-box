@@ -13,6 +13,8 @@ import (
 
 type _ResolvedServiceOptions struct {
 	ListenOptions
+	DisableDBus bool   `json:"disable_dbus,omitempty"`
+	DNSServer   string `json:"dns_server,omitempty"`
 }
 
 type ResolvedServiceOptions _ResolvedServiceOptions
