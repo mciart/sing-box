@@ -73,7 +73,7 @@ DNS-01，或 `disable_http_challenge` 为 true 时，不插规则。需要 root 
 `resolved` 服务新增两个可选字段：`disable_dbus` 和 `dns_server`。
 
 - `disable_dbus`：默认 `false`。设为 `true` 时不注册 D-Bus `org.freedesktop.resolve1`，只启动 UDP/TCP 监听，允许在同一个配置文件中配置多个 `resolved` 服务监听不同 IP 或端口。同一时刻仍只允许最多一个未禁用 D-Bus 的 `resolved` 服务。
-- `dns_server`：指定该 `resolved` 服务使用的 DNS 服务器 `tag`。不填时走默认配置文件的 `dns.rules` 和 `dns.final`；填写后 UDP 和 TCP 查询都会直接走指定的 DNS 服务器。
+- `dns_server`：指定该 `resolved` 服务使用的 DNS 服务器 `tag`。不填时走默认配置文件的 `dns.rules` 和 `dns.final`；填写后 UDP 和 TCP 查询都会优先实时读取 `/etc/hosts`，未命中再走指定的 DNS 服务器。
 
 ```json
 {
@@ -128,6 +128,7 @@ table inet dns_route {
 - `v1.14.4-mciart-1`：在上一版上加入 TCP、UDP、ICMP 共用一次选择的 urltest。
 - `v1.14.4-mciart-2`：申请 ACME 证书时，在已有的 filter input 链临时放行 HTTP-01 端口。
 - `v1.14.4-mciart-3`：支持配置多个 resolved 服务（`disable_dbus`）并可选指定 `dns_server` 出口。
+- `v1.14.4-mciart-4`：指定 `dns_server` 的 resolved 服务优先实时读取 `/etc/hosts`，未命中再走指定的 DNS 服务器。
 
 打上 `v*` 标签后，`.github/workflows/release.yml` 交叉编译 sing-box 本体并发布到 GitHub Releases。编译标签使用 `release/DEFAULT_BUILD_TAGS_OTHERS`，关闭 CGO，不包含 naive outbound。程序里的版本号取自标签名。
 

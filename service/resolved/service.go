@@ -14,6 +14,7 @@ import (
 	"github.com/sagernet/sing-box/common/listener"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
+	"github.com/sagernet/sing-box/dns/transport/hosts"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	dnsOutbound "github.com/sagernet/sing-box/protocol/dns"
@@ -134,7 +135,14 @@ func (i *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			if !loaded {
 				return E.New("DNS server not found: ", i.dnsServer)
 			}
-			i.dnsTransport = dnsTransport
+			hostsFile, err := hosts.NewDefault()
+			if err != nil {
+				return err
+			}
+			i.dnsTransport = &hostsFallbackTransport{
+				DNSTransport: dnsTransport,
+				hostsFile:    hostsFile,
+			}
 		}
 		err := i.listener.Start()
 		if err != nil {
@@ -152,6 +160,41 @@ func (i *Service) queryOptions() adapter.DNSQueryOptions {
 		}
 	}
 	return adapter.DNSQueryOptions{}
+}
+
+type hostsFallbackTransport struct {
+	adapter.DNSTransport
+	hostsFile *hosts.File
+}
+
+func (t *hostsFallbackTransport) lookupHosts(message *mDNS.Msg) (*mDNS.Msg, bool) {
+	if len(message.Question) == 0 {
+		return nil, false
+	}
+	question := message.Question[0]
+	if question.Qtype != mDNS.TypeA && question.Qtype != mDNS.TypeAAAA {
+		return nil, false
+	}
+	addresses := t.hostsFile.Lookup(mDNS.CanonicalName(question.Name))
+	if len(addresses) == 0 {
+		return nil, false
+	}
+	return dns.FixedResponse(message.Id, question, addresses, C.DefaultDNSTTL), true
+}
+
+func (t *hostsFallbackTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
+	if response, ok := t.lookupHosts(message); ok {
+		return response, nil
+	}
+	return t.DNSTransport.Exchange(ctx, message)
+}
+
+func (t *hostsFallbackTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
+	if response, ok := t.lookupHosts(message); ok {
+		callback(response, nil)
+		return
+	}
+	t.DNSTransport.ExchangeAsync(ctx, message, callback)
 }
 
 func (i *Service) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
