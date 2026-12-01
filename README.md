@@ -10,7 +10,7 @@ https://sing-box.sagernet.org
 
 ## 与原版 sing-box 的差异
 
-这一支基于 v1.14.4。运行时和原版不同的地方有协议嗅探、urltest 选择、ACME 申请时临时放行 HTTP-01 端口、resolved 服务多开与指定 DNS 出口，以及发布时用的编译流程。
+这一支基于 v1.14.7。运行时和原版不同的地方有协议嗅探、urltest 选择、ACME 申请时临时放行 HTTP-01 端口、resolved 服务多开与指定 DNS 出口，以及发布时用的编译流程。
 
 ### 协议嗅探
 
@@ -126,15 +126,14 @@ table inet dns_route {
 
 ### 发布
 
-版本号使用 `v1.14.4-mciart-N`。`N` 从 0 开始，每发布一次加 1。开发分支固定叫 `v1.14.4-mciart`，不跟随这个序号改名。
-
-`v1.14.4-mciart` 由 `v1.14.4-game` 改名而来，并且是本仓库的默认分支。
+版本号使用 `v<上游版本>-mciart-N`。`N` 从 0 开始，每发布一次加 1。当前开发分支为 `v1.14.7-mciart`（保留历史分支 `v1.14.4-mciart`）。
 
 - `v1.14.4-mciart-0`：Minecraft 与泰拉瑞亚探测。
 - `v1.14.4-mciart-1`：在上一版上加入 TCP、UDP、ICMP 共用一次选择的 urltest。
 - `v1.14.4-mciart-2`：申请 ACME 证书时，在已有的 filter input 链临时放行 HTTP-01 端口。
 - `v1.14.4-mciart-3`：支持配置多个 resolved 服务（`disable_dbus`）并可选指定 `dns_server` 出口。
 - `v1.14.4-mciart-4`：指定 `dns_server` 的 resolved 服务优先实时读取 `/etc/hosts`，未命中再走指定的 DNS 服务器。
+- `v1.14.7-mciart-5`：同步上游 `v1.14.7`，并为 `urltest` 加入统一滑窗与丢包/抖动综合打分、恢复防抖以及被动失败触发主动快探。
 
 打上 `v*` 标签后，`.github/workflows/release.yml` 交叉编译 sing-box 本体并发布到 GitHub Releases。编译标签使用 `release/DEFAULT_BUILD_TAGS_OTHERS`，关闭 CGO，不包含 naive outbound。程序里的版本号取自标签名。
 

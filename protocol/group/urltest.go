@@ -6,7 +6,6 @@ import (
 	"io"
 	"maps"
 	"net"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -126,10 +125,13 @@ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if len(outbound.tags) == 0 {
 		return nil, E.New("missing tags")
 	}
-	for i, tag := range outbound.tags {
-		if slices.Contains(outbound.tags[:i], tag) {
+	tagSet := make(map[string]struct{}, len(outbound.tags))
+	for _, tag := range outbound.tags {
+		_, loaded := tagSet[tag]
+		if loaded {
 			return nil, E.New("duplicate tag: ", tag)
 		}
+		tagSet[tag] = struct{}{}
 	}
 	return outbound, nil
 }
@@ -183,16 +185,16 @@ func (s *URLTest) AttachConnection(closer io.Closer) func() {
 	return s.group.interruptGroup.Add(closer, true)
 }
 
-func (s *URLTest) References() []string {
+func (s *URLTest) References() ([]string, []string) {
 	group := s.group
 	if group == nil {
-		return nil
+		return nil, nil
 	}
 	selected := group.snapshotSelected()
 	if selected == nil {
-		return nil
+		return nil, nil
 	}
-	return []string{selected.Tag()}
+	return []string{selected.Tag()}, nil
 }
 
 func (s *URLTest) URLTest(ctx context.Context) (map[string]uint16, error) {
@@ -682,9 +684,17 @@ type urlTestBatch struct {
 	groups   []adapter.OutboundGroup
 	access   sync.Mutex
 	result   map[string]uint16
+	stored   map[string]*adapter.URLTestHistory
+	deleted  []string
 }
 
 func URLTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, force bool) map[string]uint16 {
+	result := urlTestOutbounds(ctx, outboundManager, history, logger, outbounds, link, interval, force)
+	history.NotifyUpdated()
+	return result
+}
+
+func urlTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, force bool) map[string]uint16 {
 	b, _ := batch.New(ctx, batch.WithConcurrencyNum[any](10))
 	testBatch := &urlTestBatch{
 		ctx:      ctx,
@@ -694,9 +704,11 @@ func URLTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManag
 		batch:    b,
 		checked:  make(map[string]bool),
 		result:   make(map[string]uint16),
+		stored:   make(map[string]*adapter.URLTestHistory),
 	}
 	testBatch.test(outbounds, link, interval, force)
 	b.Wait()
+	history.UpdateURLTestHistory(testBatch.stored, testBatch.deleted)
 	for _, outboundGroup := range testBatch.groups {
 		groupHistory := history.LoadURLTestHistory(RealTag(outboundGroup, N.NetworkTCP))
 		if groupHistory != nil {
@@ -755,14 +767,16 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 						return nil, nil
 					}
 					b.logger.Debug("outbound ", tag, " unavailable: ", testResult.err)
-					b.history.DeleteURLTestHistory(tag)
+					b.access.Lock()
+					b.deleted = append(b.deleted, tag)
+					b.access.Unlock()
 				} else {
 					b.logger.Debug("outbound ", tag, " available: ", testResult.delay, "ms")
-					b.history.StoreURLTestHistory(tag, &adapter.URLTestHistory{
+					b.access.Lock()
+					b.stored[tag] = &adapter.URLTestHistory{
 						Time:  time.Now(),
 						Delay: testResult.delay,
-					})
-					b.access.Lock()
+					}
 					b.result[tag] = testResult.delay
 					b.access.Unlock()
 				}
