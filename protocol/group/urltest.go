@@ -2,6 +2,7 @@ package group
 
 import (
 	"context"
+	"errors"
 	"io"
 	"maps"
 	"net"
@@ -35,6 +36,7 @@ var (
 	_ adapter.OutboundGroup           = (*URLTest)(nil)
 	_ adapter.InterfaceUpdateListener = (*URLTest)(nil)
 	_ adapter.Referrer                = (*URLTest)(nil)
+	_ adapter.DialFailureReporter     = (*URLTest)(nil)
 )
 
 type URLTest struct {
@@ -47,9 +49,12 @@ type URLTest struct {
 	interval                     time.Duration
 	mode                         string
 	tolerance                    uint16
-	samples                      int
+	window                       int
+	maxLossRate                  float64
 	consecutive                  int
+	recoveryConsecutive          int
 	maxFailures                  int
+	fastProbeCooldown            time.Duration
 	idleTimeout                  time.Duration
 	group                        *URLTestGroup
 	checkAccess                  sync.Mutex
@@ -66,17 +71,38 @@ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLo
 	default:
 		return nil, E.New("unknown urltest mode: ", mode)
 	}
-	samples := options.Samples
-	if samples <= 0 {
-		samples = defaultURLTestSamples
+	if options.MaxLossRate < 0 || options.MaxLossRate > 1 {
+		return nil, E.New("max_loss_rate must be between 0 and 1")
+	}
+	maxLossRate := options.MaxLossRate
+	if maxLossRate == 0 {
+		maxLossRate = defaultURLTestMaxLossRate
+	}
+	window := options.Window
+	if window <= 0 {
+		window = options.Samples
+	}
+	if window <= 0 {
+		window = defaultURLTestWindow
 	}
 	consecutive := options.Consecutive
 	if consecutive <= 0 {
 		consecutive = defaultURLTestConsecutive
 	}
+	recoveryConsecutive := options.RecoveryConsecutive
+	if recoveryConsecutive <= 0 {
+		recoveryConsecutive = defaultURLTestRecoveryConsec
+	}
 	maxFailures := options.MaxFailures
 	if maxFailures <= 0 {
 		maxFailures = defaultURLTestMaxFailures
+	}
+	fastProbeCooldown := time.Duration(options.FastProbeCooldown)
+	if fastProbeCooldown < 0 {
+		return nil, E.New("fast_probe_cooldown must be non-negative")
+	}
+	if fastProbeCooldown == 0 {
+		fastProbeCooldown = defaultURLTestFastProbeCooldown
 	}
 	outbound := &URLTest{
 		Adapter:                      outbound.NewAdapter(C.TypeURLTest, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, options.Outbounds),
@@ -88,9 +114,12 @@ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLo
 		interval:                     time.Duration(options.Interval),
 		mode:                         mode,
 		tolerance:                    options.Tolerance,
-		samples:                      samples,
+		window:                       window,
+		maxLossRate:                  maxLossRate,
 		consecutive:                  consecutive,
+		recoveryConsecutive:          recoveryConsecutive,
 		maxFailures:                  maxFailures,
+		fastProbeCooldown:            fastProbeCooldown,
 		idleTimeout:                  time.Duration(options.IdleTimeout),
 		interruptExternalConnections: options.InterruptExistConnections,
 	}
@@ -121,9 +150,12 @@ func (s *URLTest) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			interval:                     s.interval,
 			mode:                         s.mode,
 			tolerance:                    s.tolerance,
-			samples:                      s.samples,
+			window:                       s.window,
+			maxLossRate:                  s.maxLossRate,
 			consecutive:                  s.consecutive,
+			recoveryConsecutive:          s.recoveryConsecutive,
 			maxFailures:                  s.maxFailures,
+			fastProbeCooldown:            s.fastProbeCooldown,
 			idleTimeout:                  s.idleTimeout,
 			interruptExternalConnections: s.interruptExternalConnections,
 		})
@@ -193,6 +225,14 @@ func (s *URLTest) InterfaceUpdated(ctx context.Context) {
 	}()
 }
 
+func (s *URLTest) ReportDialFailure(outboundTag string, destination M.Socksaddr, err error) {
+	group := s.group
+	if group == nil {
+		return
+	}
+	group.RecordDialFailure(outboundTag, destination, err)
+}
+
 func (s *URLTest) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	s.group.Touch()
 	outbound := s.group.snapshotSelected()
@@ -202,6 +242,9 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 	conn, err := outbound.DialContext(ctx, network, destination)
 	if err != nil {
 		s.logger.ErrorContext(ctx, err)
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			s.group.RecordDialFailure(outbound.Tag(), destination, err)
+		}
 		return nil, err
 	}
 	return s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
@@ -216,6 +259,9 @@ func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (ne
 	conn, err := outbound.ListenPacket(ctx, destination)
 	if err != nil {
 		s.logger.ErrorContext(ctx, err)
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			s.group.RecordDialFailure(outbound.Tag(), destination, err)
+		}
 		return nil, err
 	}
 	return s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
@@ -232,9 +278,12 @@ type URLTestGroup struct {
 	interval                     time.Duration
 	mode                         string
 	tolerance                    uint16
-	samples                      int
+	window                       int
+	maxLossRate                  float64
 	consecutive                  int
+	recoveryConsecutive          int
 	maxFailures                  int
+	fastProbeCooldown            time.Duration
 	idleTimeout                  time.Duration
 	history                      *urltest.HistoryStorage
 	checking                     atomic.Bool
@@ -242,12 +291,14 @@ type URLTestGroup struct {
 	scores                       map[string]*outboundScore
 	streakTag                    string
 	streak                       int
+	passiveTracker               passiveFailureTracker
 	interruptGroup               *interrupt.Group
 	interruptExternalConnections bool
 	access                       sync.Mutex
 	updateAccess                 sync.Mutex
 	ticker                       *time.Ticker
 	close                        chan struct{}
+	closed                       bool
 	started                      bool
 	lastActive                   common.TypedValue[time.Time]
 }
@@ -257,9 +308,12 @@ type urlTestOptions struct {
 	interval                     time.Duration
 	mode                         string
 	tolerance                    uint16
-	samples                      int
+	window                       int
+	maxLossRate                  float64
 	consecutive                  int
+	recoveryConsecutive          int
 	maxFailures                  int
+	fastProbeCooldown            time.Duration
 	idleTimeout                  time.Duration
 	interruptExternalConnections bool
 }
@@ -280,14 +334,23 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
 	if options.mode == "" {
 		options.mode = urlTestModeAuto
 	}
-	if options.samples <= 0 {
-		options.samples = defaultURLTestSamples
+	if options.window <= 0 {
+		options.window = defaultURLTestWindow
+	}
+	if options.maxLossRate <= 0 {
+		options.maxLossRate = defaultURLTestMaxLossRate
 	}
 	if options.consecutive <= 0 {
 		options.consecutive = defaultURLTestConsecutive
 	}
+	if options.recoveryConsecutive <= 0 {
+		options.recoveryConsecutive = defaultURLTestRecoveryConsec
+	}
 	if options.maxFailures <= 0 {
 		options.maxFailures = defaultURLTestMaxFailures
+	}
+	if options.fastProbeCooldown <= 0 {
+		options.fastProbeCooldown = defaultURLTestFastProbeCooldown
 	}
 	history := service.PtrFromContext[urltest.HistoryStorage](ctx)
 	if history == nil {
@@ -302,9 +365,12 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
 		interval:                     options.interval,
 		mode:                         options.mode,
 		tolerance:                    options.tolerance,
-		samples:                      options.samples,
+		window:                       options.window,
+		maxLossRate:                  options.maxLossRate,
 		consecutive:                  options.consecutive,
+		recoveryConsecutive:          options.recoveryConsecutive,
 		maxFailures:                  options.maxFailures,
+		fastProbeCooldown:            options.fastProbeCooldown,
 		idleTimeout:                  options.idleTimeout,
 		history:                      history,
 		scores:                       make(map[string]*outboundScore),
@@ -342,6 +408,7 @@ func (g *URLTestGroup) Touch() {
 func (g *URLTestGroup) Close() error {
 	g.access.Lock()
 	defer g.access.Unlock()
+	g.closed = true
 	if g.ticker == nil {
 		return nil
 	}
@@ -351,6 +418,39 @@ func (g *URLTestGroup) Close() error {
 	g.pauseCallback = nil
 	close(g.close)
 	return nil
+}
+
+func (g *URLTestGroup) scoreConfig() urlTestScoreConfig {
+	return urlTestScoreConfig{
+		window:              g.window,
+		maxFailures:         g.maxFailures,
+		maxLossRate:         g.maxLossRate,
+		recoveryConsecutive: g.recoveryConsecutive,
+	}
+}
+
+func (g *URLTestGroup) RecordDialFailure(outboundTag string, destination M.Socksaddr, err error) {
+	if err == nil || g.ctx.Err() != nil {
+		return
+	}
+	if g.pause != nil && (g.pause.IsDevicePaused() || g.pause.IsNetworkPaused()) {
+		return
+	}
+	target := destination.AddrString()
+	if target == "" {
+		return
+	}
+	g.access.Lock()
+	if !g.started || g.closed || g.selected == nil || g.selected.Tag() != outboundTag {
+		g.access.Unlock()
+		return
+	}
+	trigger := g.passiveTracker.record(outboundTag, target, time.Now(), defaultURLTestPassiveWindow, defaultURLTestPassiveThreshold, g.fastProbeCooldown)
+	g.access.Unlock()
+	if trigger && !g.checking.Load() {
+		g.logger.Debug("passive dial failures on ", outboundTag, ", triggering fast probe")
+		go g.CheckOutbounds(g.ctx, true)
+	}
 }
 
 func (g *URLTestGroup) snapshotSelected() adapter.Outbound {
@@ -456,9 +556,11 @@ func (g *URLTestGroup) recordLocked(result urlTestProbe) {
 	} else {
 		g.logger.Debug("outbound ", result.tag, " available: ", result.delay, "ms")
 	}
-	alive, median, died := score.record(result.delay, result.err != nil, g.samples, g.maxFailures)
+	alive, median, died, reason := score.record(result.delay, result.err != nil, g.scoreConfig())
 	if died {
-		g.logger.Info("outbound ", result.tag, " marked unavailable after ", g.maxFailures, " consecutive failures")
+		g.logger.Info("outbound ", result.tag, " marked unavailable: ", reason)
+	} else if reason == "recovered" {
+		g.logger.Info("outbound ", result.tag, " recovered")
 	}
 	score.pendingMedian = median
 	score.pendingAlive = alive
@@ -527,12 +629,14 @@ func (g *URLTestGroup) performUpdateCheck() {
 	for _, detour := range g.outbounds {
 		score := g.scores[detour.Tag()]
 		view := urlTestView{tag: detour.Tag()}
-		if score != nil && score.alive {
-			view.alive = true
-			view.median = score.median()
-		}
-		if score != nil && !score.alive && score.failures >= g.maxFailures {
-			view.down = true
+		if score != nil {
+			view.alive = score.alive
+			view.down = score.down
+			view.recovering = score.recovering()
+			if score.alive || view.recovering {
+				view.median = score.median()
+				view.score = score.compositeScore()
+			}
 		}
 		order = append(order, view)
 	}

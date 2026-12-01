@@ -15,8 +15,12 @@ type URLTestOutboundOptions struct {
 	Mode                      string             `json:"mode,omitempty" enum:"auto,fallback"`
 	Tolerance                 uint16             `json:"tolerance,omitempty"`
 	Samples                   int                `json:"samples,omitempty"`
+	Window                    int                `json:"window,omitempty"`
+	MaxLossRate               float64            `json:"max_loss_rate,omitempty"`
 	Consecutive               int                `json:"consecutive,omitempty"`
+	RecoveryConsecutive       int                `json:"recovery_consecutive,omitempty"`
 	MaxFailures               int                `json:"max_failures,omitempty"`
+	FastProbeCooldown         badoption.Duration `json:"fast_probe_cooldown,omitempty"`
 	IdleTimeout               badoption.Duration `json:"idle_timeout,omitempty"`
 	InterruptExistConnections bool               `json:"interrupt_exist_connections,omitempty"`
 }

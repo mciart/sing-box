@@ -7,6 +7,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-tun"
+	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
 
@@ -57,4 +58,8 @@ type IdleConnectionKeeper interface {
 
 type Referrer interface {
 	References() []string
+}
+
+type DialFailureReporter interface {
+	ReportDialFailure(outboundTag string, destination M.Socksaddr, err error)
 }

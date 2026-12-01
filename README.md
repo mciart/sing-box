@@ -25,14 +25,17 @@ https://sing-box.sagernet.org
 
 TCP、UDP 和 ICMP 共用同一次选择，只保留一个 `selected`。探测仍然是一条 HTTP 请求，不为 UDP 再测一次。结果按出站名字存一条，不再分成 TCP 和 UDP 两份。
 
+每个出口维护一个包含成功与失败结果的统一滑动窗口（`window`，默认 `10`，旧字段 `samples` 仍兼容）。
+
+- 判死条件：连续探测失败达到 `max_failures`（默认 `2`），或窗口内失败次数 ≥ 2 且丢包率达到 `max_loss_rate`（默认 `0.2`，即最近 10 次失败 ≥ 2 次），立即标记不可用并切换出口。设为 `max_failures: 1` 时，第一次探测失败就切换。
+- 恢复防抖：被标记不可用的出口必须连续探测成功 `recovery_consecutive` 次（默认 `3`），且窗口丢包率回落到 `max_loss_rate` 以下，才重新视为健康；避免半死不活线路反复横跳。若当前使用的备用出口也挂掉，可应急切到已开始响应的恢复中出口。
+
 `mode` 为 `auto` 或 `fallback`，默认 `auto`。
 
-- `auto` 比较的是最近成功样本的中位数。另一个出口必须快过 `tolerance`，并且连续 `consecutive` 次都成立，才切换。
-- `fallback` 按 `outbounds` 的顺序当优先级，不比较快慢。前面的还没被判失败就继续用前面的；它恢复后，下一轮探测成功就切回去。
+- `auto` 使用综合代价打分：`score = P50 + 2 × jitter + loss_rate × 500ms`（`jitter` 为相邻成功样本延迟差值的平均值）。另一个健康出口的综合分必须低过 `tolerance`，并且连续 `consecutive` 次（默认 `3`）成立，才切换。
+- `fallback` 按 `outbounds` 的顺序当优先级，不比较快慢。当前主线触发判死条件后立刻切备线；主线满足恢复防抖条件后再切回。
 
-每个出口保留最近 `samples` 次成功延迟，默认 `5` 次。一次变慢只增加一个成功样本，不换出口。
-
-连不上、超时、重置单独计数。连续失败要达到 `max_failures`，默认 `2` 次，才删掉可用记录并换出口。设为 `1` 时，第一次探测失败就切换。单次用户连接失败不会清掉记录，也不会因此换出口。
+被动失败快探：单次用户连接失败仍不会清掉记录或直接换出口；但当当前选中的出口在 5 秒内对 ≥ 2 个不同目标域名/IP 出现拨号失败时，会立即触发一次主动探测（受 `fast_probe_cooldown` 冷却限制，默认 `3s`），配合较长的 `interval`（如 `30s`）也能在 3–5 秒内完成故障切换。
 
 `interrupt_exist_connections` 默认仍是 `false`。只有 `selected` 真正换成另一个出口时，才打断这个组自己拨出去的内部连接，例如 DNS。用户正在看的视频保持不断。
 
@@ -42,12 +45,15 @@ TCP、UDP 和 ICMP 共用同一次选择，只保留一个 `selected`。探测�
   "tag": "urltest",
   "outbounds": ["de", "us"],
   "url": "https://cp.cloudflare.com/generate_204",
-  "interval": "10s",
+  "interval": "30s",
   "mode": "auto",
   "tolerance": 100,
-  "samples": 5,
+  "window": 10,
+  "max_loss_rate": 0.2,
   "consecutive": 3,
+  "recovery_consecutive": 3,
   "max_failures": 2,
+  "fast_probe_cooldown": "3s",
   "interrupt_exist_connections": false
 }
 ```

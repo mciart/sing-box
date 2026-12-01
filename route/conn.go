@@ -2,6 +2,7 @@ package route
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -39,6 +40,21 @@ type ConnectionManager struct {
 func NewConnectionManager(ctx context.Context, logger logger.ContextLogger) *ConnectionManager {
 	return &ConnectionManager{
 		logger: logger,
+	}
+}
+
+func reportChainDialFailure(ctx context.Context, metadata adapter.InboundContext, err error) {
+	if len(metadata.OutboundChain) < 2 || errors.Is(ctx.Err(), context.Canceled) {
+		return
+	}
+	destination := metadata.Destination
+	if metadata.Domain != "" {
+		destination = M.Socksaddr{Fqdn: metadata.Domain, Port: destination.Port}
+	}
+	for i := 0; i < len(metadata.OutboundChain)-1; i++ {
+		if reporter, ok := metadata.OutboundChain[i].(adapter.DialFailureReporter); ok {
+			reporter.ReportDialFailure(metadata.OutboundChain[i+1].Tag(), destination, err)
+		}
 	}
 }
 
@@ -106,6 +122,7 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 		remoteConn, err = this.DialContext(ctx, N.NetworkTCP, metadata.Destination)
 	}
 	if err != nil {
+		reportChainDialFailure(ctx, metadata, err)
 		var remoteString string
 		if len(metadata.DestinationAddresses) > 0 {
 			remoteString = "[" + strings.Join(common.Map(metadata.DestinationAddresses, netip.Addr.String), ",") + "]"
@@ -181,6 +198,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 			remoteConn, err = this.DialContext(ctx, N.NetworkUDP, metadata.Destination)
 		}
 		if err != nil {
+			reportChainDialFailure(ctx, metadata, err)
 			var remoteString string
 			if len(metadata.DestinationAddresses) > 0 {
 				remoteString = "[" + strings.Join(common.Map(metadata.DestinationAddresses, netip.Addr.String), ",") + "]"
@@ -210,6 +228,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 			remotePacketConn, err = this.ListenPacket(ctx, metadata.Destination)
 		}
 		if err != nil {
+			reportChainDialFailure(ctx, metadata, err)
 			var dialerString string
 			if outbound, isOutbound := this.(adapter.Outbound); isOutbound {
 				dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
