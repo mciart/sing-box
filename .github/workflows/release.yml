@@ -114,6 +114,8 @@ jobs:
             '' \
             '`resolved` supports `disable_dbus` for multiple instances and optional `dns_server` (checking `/etc/hosts` first before querying the designated DNS transport).' \
             '' \
+            'DNS `ipv4_only` / `ipv6_only` strategy filters disallowed `A`/`AAAA` records across Answer/Ns/Extra sections, strips `ipv4hint`/`ipv6hint` (and cleans `mandatory`) in `HTTPS`/`SVCB` records, clears `AD` and invalidated `RRSIG`s when modified, and keeps cached responses unfiltered across strategies.' \
+            '' \
             'These binaries use `release/DEFAULT_BUILD_TAGS_OTHERS` with CGO disabled. That includes `with_quic`, `with_utls`, `with_wireguard`, `with_acme`, and `with_gvisor`. The naive outbound is not included.' \
             > notes.md
           gh release create "${GITHUB_REF_NAME}" dist/* \

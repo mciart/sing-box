@@ -159,21 +159,28 @@ func AppendDNSRecordAddresses(addresses []netip.Addr, rawRecord dns.RR) []netip.
 			addresses = append(addresses, addr)
 		}
 	case *dns.HTTPS:
-		for _, value := range record.SVCB.Value {
-			switch hint := value.(type) {
-			case *dns.SVCBIPv4Hint:
-				for _, ip := range hint.Hint {
-					addr := M.AddrFromIP(ip).Unmap()
-					if addr.IsValid() {
-						addresses = append(addresses, addr)
-					}
+		addresses = appendSVCBHintAddresses(addresses, record.SVCB.Value)
+	case *dns.SVCB:
+		addresses = appendSVCBHintAddresses(addresses, record.Value)
+	}
+	return addresses
+}
+
+func appendSVCBHintAddresses(addresses []netip.Addr, values []dns.SVCBKeyValue) []netip.Addr {
+	for _, value := range values {
+		switch hint := value.(type) {
+		case *dns.SVCBIPv4Hint:
+			for _, ip := range hint.Hint {
+				addr := M.AddrFromIP(ip).Unmap()
+				if addr.IsValid() {
+					addresses = append(addresses, addr)
 				}
-			case *dns.SVCBIPv6Hint:
-				for _, ip := range hint.Hint {
-					addr := M.AddrFromIP(ip)
-					if addr.IsValid() {
-						addresses = append(addresses, addr)
-					}
+			}
+		case *dns.SVCBIPv6Hint:
+			for _, ip := range hint.Hint {
+				addr := M.AddrFromIP(ip)
+				if addr.IsValid() {
+					addresses = append(addresses, addr)
 				}
 			}
 		}

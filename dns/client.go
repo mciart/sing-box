@@ -311,6 +311,7 @@ func (c *Client) beginExchange(ctx context.Context, transport adapter.DNSTranspo
 				if isStale {
 					c.backgroundRefreshDNS(transport, cacheKey, message.Copy(), options)
 				}
+				filterResponseByStrategy(response, options.Strategy)
 				if responseChecker != nil && !responseChecker(response) {
 					logRejectedResponse(c.logger, ctx, response)
 					return nil, nil, exchangeDone, ErrResponseRejectedCached
@@ -369,7 +370,12 @@ func (c *Client) finishExchange(transport adapter.DNSTransport, operation *excha
 		if response.Rcode != dns.RcodeSuccess && response.Rcode != dns.RcodeNameError {
 			rejected = true
 		} else {
-			rejected = !operation.responseChecker(response)
+			checkedResponse := response
+			if operation.options.Strategy == C.DomainStrategyIPv4Only || operation.options.Strategy == C.DomainStrategyIPv6Only {
+				checkedResponse = response.Copy()
+				filterResponseByStrategy(checkedResponse, operation.options.Strategy)
+			}
+			rejected = !operation.responseChecker(checkedResponse)
 		}
 		if rejected {
 			if !disableCache && c.rdrc != nil {
@@ -379,13 +385,14 @@ func (c *Client) finishExchange(transport adapter.DNSTransport, operation *excha
 			return response, ErrResponseRejected
 		}
 	}
-	timeToLive := applyResponseOptions(question, response, operation.options)
+	timeToLive := applyResponseOptions(response, operation.options)
 	if !disableCache {
 		cacheKey, storable := c.finishCacheKey(transport, operation.cacheKey)
 		if storable {
 			c.storeCache(cacheKey, response, timeToLive)
 		}
 	}
+	filterResponseByStrategy(response, operation.options.Strategy)
 	response.Id = operation.messageId
 	requestEDNSOpt := operation.message.IsEdns0()
 	responseEDNSOpt := response.IsEdns0()
@@ -581,6 +588,7 @@ func (c *Client) questionCache(ctx context.Context, transport adapter.DNSTranspo
 		}
 		c.backgroundRefreshDNS(transport, cacheKey, c.prepareExchangeMessage(message.Copy(), options), options)
 	}
+	filterResponseByStrategy(response, options.Strategy)
 	if responseChecker != nil && !responseChecker(response) {
 		logRejectedResponse(c.logger, ctx, response)
 		return nil, ErrResponseRejectedCached
@@ -654,29 +662,162 @@ func (c *Client) loadPersistentResponse(key dnsCacheKey) (*dns.Msg, int, bool) {
 	return response, nowTTL, false
 }
 
-func applyResponseOptions(question dns.Question, response *dns.Msg, options adapter.DNSQueryOptions) uint32 {
-	if question.Qtype == dns.TypeHTTPS && (options.Strategy == C.DomainStrategyIPv4Only || options.Strategy == C.DomainStrategyIPv6Only) {
-		for _, rr := range response.Answer {
-			https, isHTTPS := rr.(*dns.HTTPS)
-			if !isHTTPS {
-				continue
-			}
-			content := https.SVCB
-			content.Value = common.Filter(content.Value, func(it dns.SVCBKeyValue) bool {
-				if options.Strategy == C.DomainStrategyIPv4Only {
-					return it.Key() != dns.SVCB_IPV6HINT
-				}
-				return it.Key() != dns.SVCB_IPV4HINT
-			})
-			https.SVCB = content
-		}
-	}
+func applyResponseOptions(response *dns.Msg, options adapter.DNSQueryOptions) uint32 {
 	timeToLive := computeTimeToLive(response)
 	if options.RewriteTTL != nil {
 		timeToLive = *options.RewriteTTL
 	}
 	normalizeTTL(response, timeToLive)
 	return timeToLive
+}
+
+func filterResponseByStrategy(response *dns.Msg, strategy C.DomainStrategy) {
+	if response == nil {
+		return
+	}
+	var (
+		dropRRType  uint16
+		dropHintKey dns.SVCBKey
+	)
+	switch strategy {
+	case C.DomainStrategyIPv4Only:
+		dropRRType = dns.TypeAAAA
+		dropHintKey = dns.SVCB_IPV6HINT
+	case C.DomainStrategyIPv6Only:
+		dropRRType = dns.TypeA
+		dropHintKey = dns.SVCB_IPV4HINT
+	default:
+		return
+	}
+	var modifiedTypes map[uint16]bool
+	markModified := func(rrtype uint16) {
+		if modifiedTypes == nil {
+			modifiedTypes = make(map[uint16]bool, 2)
+		}
+		modifiedTypes[rrtype] = true
+	}
+	filterSection := func(records []dns.RR) []dns.RR {
+		if len(records) == 0 {
+			return records
+		}
+		var (
+			filtered []dns.RR
+			changed  bool
+		)
+		for i, rr := range records {
+			var (
+				keep        = true
+				replacement = rr
+			)
+			switch record := rr.(type) {
+			case *dns.A:
+				if dropRRType == dns.TypeA {
+					keep = false
+					markModified(dns.TypeA)
+				}
+			case *dns.AAAA:
+				if dropRRType == dns.TypeAAAA {
+					keep = false
+					markModified(dns.TypeAAAA)
+				}
+			case *dns.HTTPS:
+				if newValues, ok := filterSVCBValues(record.SVCB.Value, dropHintKey); ok {
+					cloned := *record
+					cloned.SVCB.Value = newValues
+					replacement = &cloned
+					markModified(dns.TypeHTTPS)
+				}
+			case *dns.SVCB:
+				if newValues, ok := filterSVCBValues(record.Value, dropHintKey); ok {
+					cloned := *record
+					cloned.Value = newValues
+					replacement = &cloned
+					markModified(dns.TypeSVCB)
+				}
+			}
+			if !keep || replacement != rr {
+				if !changed {
+					changed = true
+					filtered = make([]dns.RR, 0, len(records))
+					filtered = append(filtered, records[:i]...)
+				}
+			}
+			if changed && keep {
+				filtered = append(filtered, replacement)
+			}
+		}
+		if changed {
+			return filtered
+		}
+		return records
+	}
+
+	response.Answer = filterSection(response.Answer)
+	response.Ns = filterSection(response.Ns)
+	response.Extra = filterSection(response.Extra)
+
+	if len(modifiedTypes) == 0 {
+		return
+	}
+	response.AuthenticatedData = false
+	stripRRSIG := func(records []dns.RR) []dns.RR {
+		if len(records) == 0 {
+			return records
+		}
+		return common.Filter(records, func(it dns.RR) bool {
+			if rrsig, isRRSIG := it.(*dns.RRSIG); isRRSIG && modifiedTypes[rrsig.TypeCovered] {
+				return false
+			}
+			return true
+		})
+	}
+	response.Answer = stripRRSIG(response.Answer)
+	response.Ns = stripRRSIG(response.Ns)
+	response.Extra = stripRRSIG(response.Extra)
+}
+
+func filterSVCBValues(values []dns.SVCBKeyValue, dropHintKey dns.SVCBKey) ([]dns.SVCBKeyValue, bool) {
+	needsFilter := false
+	for _, kv := range values {
+		if kv.Key() == dropHintKey {
+			needsFilter = true
+			break
+		}
+		if mandatory, isMandatory := kv.(*dns.SVCBMandatory); isMandatory {
+			for _, code := range mandatory.Code {
+				if code == dropHintKey {
+					needsFilter = true
+					break
+				}
+			}
+			if needsFilter {
+				break
+			}
+		}
+	}
+	if !needsFilter {
+		return values, false
+	}
+	filtered := make([]dns.SVCBKeyValue, 0, len(values))
+	for _, kv := range values {
+		if kv.Key() == dropHintKey {
+			continue
+		}
+		if mandatory, isMandatory := kv.(*dns.SVCBMandatory); isMandatory {
+			newCodes := make([]dns.SVCBKey, 0, len(mandatory.Code))
+			for _, code := range mandatory.Code {
+				if code != dropHintKey {
+					newCodes = append(newCodes, code)
+				}
+			}
+			if len(newCodes) > 0 {
+				filtered = append(filtered, &dns.SVCBMandatory{Code: newCodes})
+			}
+			continue
+		}
+		filtered = append(filtered, kv)
+	}
+	return filtered, true
 }
 
 func (c *Client) backgroundRefreshDNS(transport adapter.DNSTransport, key dnsCacheKey, message *dns.Msg, options adapter.DNSQueryOptions) {
@@ -707,7 +848,7 @@ func (c *Client) backgroundRefreshDNS(transport adapter.DNSTransport, key dnsCac
 		if !storable {
 			return
 		}
-		timeToLive := applyResponseOptions(key.Question, response, options)
+		timeToLive := applyResponseOptions(response, options)
 		c.storeCache(storeKey, response, timeToLive)
 		logRefreshedResponse(c.logger, ctx, response, timeToLive)
 	}()

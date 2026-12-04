@@ -580,6 +580,22 @@ func (r *Router) finalizeExchangeOptions(options adapter.DNSQueryOptions) adapte
 	return options
 }
 
+func (r *Router) applyStrategyToRespondedMessage(request *mDNS.Msg, response *mDNS.Msg, options adapter.DNSQueryOptions) *mDNS.Msg {
+	strategy := r.finalizeExchangeOptions(options).Strategy
+	if strategy != C.DomainStrategyIPv4Only && strategy != C.DomainStrategyIPv6Only {
+		return response
+	}
+	if len(request.Question) > 0 {
+		qtype := request.Question[0].Qtype
+		if qtype == mDNS.TypeA && strategy == C.DomainStrategyIPv6Only || qtype == mDNS.TypeAAAA && strategy == C.DomainStrategyIPv4Only {
+			return FixedResponseStatus(request, mDNS.RcodeSuccess)
+		}
+	}
+	filtered := response.Copy()
+	filterResponseByStrategy(filtered, strategy)
+	return filtered
+}
+
 func (r *Router) walkDNSRules(ctx context.Context, rules []adapter.DNSRule, message *mDNS.Msg, state *dnsRuleWalkState, allowFakeIP bool) (exchangeWithRulesResult, *dnsWalkSuspension) {
 	metadata := adapter.ContextFrom(ctx)
 	if metadata == nil {
@@ -697,7 +713,7 @@ func (r *Router) walkDNSRules(ctx context.Context, rules []adapter.DNSRule, mess
 					}, nil
 				}
 				return exchangeWithRulesResult{
-					response:  namedResponse,
+					response:  r.applyStrategyToRespondedMessage(message, namedResponse, state.effectiveOptions),
 					transport: state.namedTransports[responseTag],
 				}, nil
 			}
@@ -713,7 +729,7 @@ func (r *Router) walkDNSRules(ctx context.Context, rules []adapter.DNSRule, mess
 				}, nil
 			}
 			return exchangeWithRulesResult{
-				response:  response,
+				response:  r.applyStrategyToRespondedMessage(message, response, state.effectiveOptions),
 				transport: state.anonymousFuture.transport,
 			}, nil
 		case *R.RuleActionDNSRoute:
@@ -866,7 +882,7 @@ func (r *Router) sweepArmedDNSRules(ctx context.Context, message *mDNS.Msg, stat
 				}, nil, true
 			}
 			return exchangeWithRulesResult{
-				response:  response,
+				response:  r.applyStrategyToRespondedMessage(message, response, armed.options),
 				transport: transport,
 			}, nil, true
 		case *R.RuleActionDNSRoute:
@@ -1442,7 +1458,7 @@ func isResolverDiscoveryQuery(question mDNS.Question) bool {
 
 func isAddressQuery(message *mDNS.Msg) bool {
 	for _, question := range message.Question {
-		if question.Qtype == mDNS.TypeA || question.Qtype == mDNS.TypeAAAA || question.Qtype == mDNS.TypeHTTPS {
+		if question.Qtype == mDNS.TypeA || question.Qtype == mDNS.TypeAAAA || question.Qtype == mDNS.TypeHTTPS || question.Qtype == mDNS.TypeSVCB {
 			return true
 		}
 	}
