@@ -10,7 +10,7 @@ https://sing-box.sagernet.org
 
 ## 与原版 sing-box 的差异
 
-这一支基于 v1.14.7。运行时和原版不同的地方有协议嗅探、urltest 选择、ACME 申请时临时放行 HTTP-01 端口、resolved 服务多开与指定 DNS 出口、DNS `ipv4_only`/`ipv6_only` 全记录过滤，以及发布时用的编译流程。
+这一支基于 v1.14.9。运行时和原版不同的地方有协议嗅探、urltest 选择、ACME 申请时临时放行 HTTP-01 端口、resolved 服务多开与指定 DNS 出口、DNS 策略（`ipv4_only`/`ipv6_only`/`prefer_ipv4`/`prefer_ipv6`）全记录过滤，以及发布时用的编译流程。
 
 ### 协议嗅探
 
@@ -124,18 +124,23 @@ table inet dns_route {
 }
 ```
 
-### DNS 策略过滤（ipv4_only / ipv6_only）
+### DNS 策略过滤（ipv4_only / ipv6_only / prefer_ipv4 / prefer_ipv6）
 
-当 DNS 策略为 `ipv4_only` 或 `ipv6_only` 时，除了直接拦截对应 `AAAA` / `A` 查询外，还会对返回的 DNS 响应按策略过滤：
+DNS 策略不仅作用于 sing-box 自身拨号，也完整作用于对外/代理转发的 DNS 响应：
 
-- **`HTTPS`（Type 65）与 `SVCB`（Type 64）**：`ipv6_only` 剔除 `ipv4hint`，`ipv4_only` 剔除 `ipv6hint`，同时保留 `alpn`、`ech`、`port` 等参数；若 `mandatory` 中包含被剔除的 key 一并移除（清空时移除整项 `mandatory` 以符合 RFC 9460）。
-- **Answer / Authority / Additional（Extra）段**：一并剔除禁用地址族的 `A` 或 `AAAA` 附加记录（例如 `HTTPS`、`SVCB`、`SRV`、`MX` 响应附带的胶水记录，或 `ANY` 响应中的地址记录）。
+- **`ipv4_only` / `ipv6_only`**：直接拦截对应 `AAAA` / `A` 查询，并无条件过滤响应中的禁用地址族：
+  - **`HTTPS`（Type 65）与 `SVCB`（Type 64）**：`ipv6_only` 剔除 `ipv4hint`，`ipv4_only` 剔除 `ipv6hint`，同时保留 `alpn`、`ech`、`port` 等参数；若 `mandatory` 中包含被剔除的 key 一并移除（清空时移除整项 `mandatory` 以符合 RFC 9460）。
+  - **Answer / Authority / Additional（Extra）段**：一并剔除禁用地址族的 `A` 或 `AAAA` 附加记录（例如 `HTTPS`、`SVCB`、`SRV`、`MX` 响应附带的胶水记录，或 `ANY` 响应中的地址记录）。
+- **`prefer_ipv4` / `prefer_ipv6`**：
+  - **对 `A` / `AAAA` 查询**：当目标域名存在首选地址族记录时（例如 `prefer_ipv6` 下存在 `AAAA`，或 `prefer_ipv4` 下存在 `A`，探测复用缓存与并发去重），对非首选地址族查询返回空 `NOERROR`，使下游客户端与浏览器真正优先走首选协议；若域名为单栈（无首选地址族记录），则正常放行回退到另一地址族，不影响单栈站点访问。
+  - **对 `HTTPS` / `SVCB` 与 `Answer`/`Ns`/`Extra` 段**：当同记录或目标域名存在首选地址族时，剔除非首选 hint（并清理 `mandatory`）与附加地址记录；若仅存在非首选地址族，则原样保留。
+  - **对 sing-box 内部 `Lookup`**：仍按首选地址族在前、另一地址族在后排序，保留拨号回退能力。
 - **DNSSEC 规范处理**：仅在响应内容实际被改写或剔除时，将 `AD` 标志置为 `false` 并移除对应记录类型的 `RRSIG`；未改动的响应保持原样。
 - **缓存隔离**：DNS 缓存中保存未过滤的原始响应，每次命中缓存返回前再按当前查询策略过滤，避免不同规则间互相污染缓存。
 
 ### 发布
 
-版本号使用 `v<上游版本>-mciart-N`。`N` 从 0 开始，每发布一次加 1。当前开发分支为 `v1.14.7-mciart`（保留历史分支 `v1.14.4-mciart`）。
+版本号使用 `v<上游版本>-mciart-N`。`N` 从 0 开始，每发布一次加 1。当前开发分支为 `v1.14.9-mciart`（保留历史分支 `v1.14.4-mciart`、`v1.14.7-mciart`）。
 
 - `v1.14.4-mciart-0`：Minecraft 与泰拉瑞亚探测。
 - `v1.14.4-mciart-1`：在上一版上加入 TCP、UDP、ICMP 共用一次选择的 urltest。
@@ -144,6 +149,7 @@ table inet dns_route {
 - `v1.14.4-mciart-4`：指定 `dns_server` 的 resolved 服务优先实时读取 `/etc/hosts`，未命中再走指定的 DNS 服务器。
 - `v1.14.7-mciart-5`：同步上游 `v1.14.7`，并为 `urltest` 加入统一滑窗与丢包/抖动综合打分、恢复防抖以及被动失败触发主动快探。
 - `v1.14.7-mciart-6`：增强 DNS `ipv4_only` / `ipv6_only` 策略过滤，覆盖 `HTTPS`/`SVCB` hint 与 `mandatory`、`Answer`/`Ns`/`Extra` 附加地址记录、DNSSEC `RRSIG`/`AD` 清理与缓存策略隔离。
+- `v1.14.9-mciart-7`：同步上游 `v1.14.9`，并为 `prefer_ipv4` / `prefer_ipv6` 补齐代理/下游 DNS 全记录优先过滤（含单栈自动回退）。
 
 打上 `v*` 标签后，`.github/workflows/release.yml` 交叉编译 sing-box 本体并发布到 GitHub Releases。编译标签使用 `release/DEFAULT_BUILD_TAGS_OTHERS`，关闭 CGO，不包含 naive outbound。程序里的版本号取自标签名。
 

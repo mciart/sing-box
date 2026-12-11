@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -237,7 +238,19 @@ const (
 	exchangeWait
 )
 
+type lookupPreserveFallbackKey struct{}
+
+func contextWithLookupPreserveFallback(ctx context.Context) context.Context {
+	return context.WithValue(ctx, lookupPreserveFallbackKey{}, true)
+}
+
+func isLookupPreserveFallback(ctx context.Context) bool {
+	preserve, _ := ctx.Value(lookupPreserveFallbackKey{}).(bool)
+	return preserve
+}
+
 type exchangeOperation struct {
+	callerCtx       context.Context
 	ctx             context.Context
 	message         *dns.Msg
 	question        dns.Question
@@ -286,6 +299,7 @@ func (c *Client) beginExchange(ctx context.Context, transport adapter.DNSTranspo
 	message = c.prepareExchangeMessage(message, options)
 	disableCache := !isSimpleRequest || c.disableCache || options.DisableCache
 	operation := &exchangeOperation{
+		callerCtx:       ctx,
 		message:         message,
 		question:        question,
 		messageId:       message.Id,
@@ -311,7 +325,14 @@ func (c *Client) beginExchange(ctx context.Context, transport adapter.DNSTranspo
 				if isStale {
 					c.backgroundRefreshDNS(transport, cacheKey, message.Copy(), options)
 				}
-				filterResponseByStrategy(response, options.Strategy)
+				if !allowWait && needsPreferredProbe(response, options.Strategy) {
+					return nil, nil, exchangeWait, nil
+				}
+				var hasPreferred func(string) bool
+				if needsPreferredProbe(response, options.Strategy) {
+					hasPreferred = c.newPreferredProbeFunc(ctx, transport, message, options)
+				}
+				filterResponseByStrategy(response, options.Strategy, hasPreferred)
 				if responseChecker != nil && !responseChecker(response) {
 					logRejectedResponse(c.logger, ctx, response)
 					return nil, nil, exchangeDone, ErrResponseRejectedCached
@@ -365,15 +386,19 @@ func (c *Client) finishExchange(transport adapter.DNSTransport, operation *excha
 	ctx := operation.ctx
 	question := operation.question
 	disableCache := operation.disableCache || (response.Rcode != dns.RcodeSuccess && response.Rcode != dns.RcodeNameError)
+	var hasPreferred func(string) bool
+	if needsPreferredProbe(response, operation.options.Strategy) {
+		hasPreferred = c.newPreferredProbeFunc(operation.callerCtx, transport, operation.message, operation.options)
+	}
 	if operation.responseChecker != nil {
 		var rejected bool
 		if response.Rcode != dns.RcodeSuccess && response.Rcode != dns.RcodeNameError {
 			rejected = true
 		} else {
 			checkedResponse := response
-			if operation.options.Strategy == C.DomainStrategyIPv4Only || operation.options.Strategy == C.DomainStrategyIPv6Only {
+			if operation.options.Strategy != C.DomainStrategyAsIS {
 				checkedResponse = response.Copy()
-				filterResponseByStrategy(checkedResponse, operation.options.Strategy)
+				filterResponseByStrategy(checkedResponse, operation.options.Strategy, hasPreferred)
 			}
 			rejected = !operation.responseChecker(checkedResponse)
 		}
@@ -392,7 +417,7 @@ func (c *Client) finishExchange(transport adapter.DNSTransport, operation *excha
 			c.storeCache(cacheKey, response, timeToLive)
 		}
 	}
-	filterResponseByStrategy(response, operation.options.Strategy)
+	filterResponseByStrategy(response, operation.options.Strategy, hasPreferred)
 	response.Id = operation.messageId
 	requestEDNSOpt := operation.message.IsEdns0()
 	responseEDNSOpt := response.IsEdns0()
@@ -414,6 +439,24 @@ func (c *Client) Exchange(ctx context.Context, transport adapter.DNSTransport, m
 	}
 	ctx, cancel := context.WithTimeout(ctx, options.Timeout)
 	defer cancel()
+	if !isLookupPreserveFallback(ctx) && len(message.Question) > 0 {
+		if probeQtype, needCheck := preferredCounterpartQtype(message.Question[0].Qtype, options.Strategy); needCheck {
+			probeMsg := newPreferredProbeMessage(message.Question[0].Name, probeQtype, message)
+			probeOptions := options
+			probeOptions.Strategy = C.DomainStrategyAsIS
+			probeResp, probeErr := c.exchangeDirect(ctx, transport, probeMsg, probeOptions, responseChecker)
+			if probeErr == nil && responseHasRRType(probeResp, probeQtype) {
+				if c.logger != nil {
+					c.logger.DebugContext(ctx, "strategy preferred counterpart exists")
+				}
+				return FixedResponseStatus(message, dns.RcodeSuccess), nil
+			}
+		}
+	}
+	return c.exchangeDirect(ctx, transport, message, options, responseChecker)
+}
+
+func (c *Client) exchangeDirect(ctx context.Context, transport adapter.DNSTransport, message *dns.Msg, options adapter.DNSQueryOptions, responseChecker func(response *dns.Msg) bool) (*dns.Msg, error) {
 	operation, earlyResponse, status, err := c.beginExchange(ctx, transport, message, options, responseChecker, true)
 	if status != exchangeReady {
 		return earlyResponse, err
@@ -431,28 +474,66 @@ func (c *Client) ExchangeAsync(ctx context.Context, transport adapter.DNSTranspo
 		options.Timeout = c.timeout
 	}
 	ctx, cancel := context.WithTimeout(ctx, options.Timeout)
+	if !isLookupPreserveFallback(ctx) && len(message.Question) > 0 {
+		if probeQtype, needCheck := preferredCounterpartQtype(message.Question[0].Qtype, options.Strategy); needCheck {
+			probeMsg := newPreferredProbeMessage(message.Question[0].Name, probeQtype, message)
+			probeOptions := options
+			probeOptions.Strategy = C.DomainStrategyAsIS
+			c.exchangeAsyncDirect(ctx, nil, transport, probeMsg, probeOptions, responseChecker, func(probeResp *dns.Msg, probeErr error) {
+				if probeErr == nil && responseHasRRType(probeResp, probeQtype) {
+					cancel()
+					if c.logger != nil {
+						c.logger.DebugContext(ctx, "strategy preferred counterpart exists")
+					}
+					callback(FixedResponseStatus(message, dns.RcodeSuccess), nil)
+					return
+				}
+				c.exchangeAsyncDirect(ctx, cancel, transport, message, options, responseChecker, callback)
+			})
+			return
+		}
+	}
+	c.exchangeAsyncDirect(ctx, cancel, transport, message, options, responseChecker, callback)
+}
+
+func (c *Client) exchangeAsyncDirect(ctx context.Context, cancel context.CancelFunc, transport adapter.DNSTransport, message *dns.Msg, options adapter.DNSQueryOptions, responseChecker func(response *dns.Msg) bool, callback func(response *dns.Msg, err error)) {
+	doneCancel := func() {
+		if cancel != nil {
+			cancel()
+		}
+	}
 	operation, earlyResponse, status, err := c.beginExchange(ctx, transport, message, options, responseChecker, false)
 	switch status {
 	case exchangeDone:
-		cancel()
+		doneCancel()
 		callback(earlyResponse, err)
 		return
 	case exchangeWait:
 		go func() {
-			response, exchangeErr := c.Exchange(ctx, transport, message, options, responseChecker)
-			cancel()
+			response, exchangeErr := c.exchangeDirect(ctx, transport, message, options, responseChecker)
+			doneCancel()
 			callback(response, exchangeErr)
 		}()
 		return
 	}
 	finish := func(response *dns.Msg, exchangeErr error) {
-		cancel()
 		if exchangeErr != nil {
+			doneCancel()
 			operation.release()
 			callback(nil, exchangeErr)
 			return
 		}
+		if needsPreferredProbe(response, operation.options.Strategy) {
+			go func() {
+				finishedResponse, finishErr := c.finishExchange(transport, operation, response)
+				doneCancel()
+				operation.release()
+				callback(finishedResponse, finishErr)
+			}()
+			return
+		}
 		finishedResponse, finishErr := c.finishExchange(transport, operation, response)
+		doneCancel()
 		operation.release()
 		callback(finishedResponse, finishErr)
 	}
@@ -477,6 +558,8 @@ func (c *Client) Lookup(ctx context.Context, transport adapter.DNSTransport, dom
 		return c.lookupToExchange(ctx, transport, dnsName, dns.TypeA, lookupOptions, responseChecker)
 	case C.DomainStrategyIPv6Only:
 		return c.lookupToExchange(ctx, transport, dnsName, dns.TypeAAAA, lookupOptions, responseChecker)
+	case C.DomainStrategyPreferIPv4, C.DomainStrategyPreferIPv6:
+		ctx = contextWithLookupPreserveFallback(ctx)
 	}
 	var response4 []netip.Addr
 	var response6 []netip.Addr
@@ -588,7 +671,7 @@ func (c *Client) questionCache(ctx context.Context, transport adapter.DNSTranspo
 		}
 		c.backgroundRefreshDNS(transport, cacheKey, c.prepareExchangeMessage(message.Copy(), options), options)
 	}
-	filterResponseByStrategy(response, options.Strategy)
+	filterResponseByStrategy(response, options.Strategy, nil)
 	if responseChecker != nil && !responseChecker(response) {
 		logRejectedResponse(c.logger, ctx, response)
 		return nil, ErrResponseRejectedCached
@@ -671,24 +754,241 @@ func applyResponseOptions(response *dns.Msg, options adapter.DNSQueryOptions) ui
 	return timeToLive
 }
 
-func filterResponseByStrategy(response *dns.Msg, strategy C.DomainStrategy) {
+func canonicalDNSName(name string) string {
+	return strings.ToLower(dns.Fqdn(name))
+}
+
+func preferredCounterpartQtype(qtype uint16, strategy C.DomainStrategy) (uint16, bool) {
+	switch {
+	case qtype == dns.TypeA && strategy == C.DomainStrategyPreferIPv6:
+		return dns.TypeAAAA, true
+	case qtype == dns.TypeAAAA && strategy == C.DomainStrategyPreferIPv4:
+		return dns.TypeA, true
+	default:
+		return 0, false
+	}
+}
+
+func preferredQtypeForStrategy(strategy C.DomainStrategy) (uint16, bool) {
+	switch strategy {
+	case C.DomainStrategyPreferIPv4:
+		return dns.TypeA, true
+	case C.DomainStrategyPreferIPv6:
+		return dns.TypeAAAA, true
+	default:
+		return 0, false
+	}
+}
+
+func responseHasRRType(response *dns.Msg, rrtype uint16) bool {
+	if response == nil || response.Rcode != dns.RcodeSuccess {
+		return false
+	}
+	for _, rr := range response.Answer {
+		if rr.Header().Rrtype == rrtype {
+			return true
+		}
+	}
+	return false
+}
+
+func newPreferredProbeMessage(name string, qtype uint16, template *dns.Msg) *dns.Msg {
+	probe := &dns.Msg{
+		MsgHdr: dns.MsgHdr{
+			RecursionDesired: true,
+		},
+		Question: []dns.Question{{
+			Name:   dns.Fqdn(name),
+			Qtype:  qtype,
+			Qclass: dns.ClassINET,
+		}},
+	}
+	if template != nil {
+		if subnet := clientSubnetFromMessage(template); subnet.IsValid() {
+			probe = SetClientSubnet(probe, subnet)
+		}
+	}
+	return probe
+}
+
+func (c *Client) newPreferredProbeFunc(ctx context.Context, transport adapter.DNSTransport, template *dns.Msg, options adapter.DNSQueryOptions) func(string) bool {
+	probeQtype, ok := preferredQtypeForStrategy(options.Strategy)
+	if !ok {
+		return nil
+	}
+	probeOptions := options
+	probeOptions.Strategy = C.DomainStrategyAsIS
+	cache := make(map[string]bool)
+	return func(name string) bool {
+		canon := canonicalDNSName(name)
+		if result, loaded := cache[canon]; loaded {
+			return result
+		}
+		probeMsg := newPreferredProbeMessage(canon, probeQtype, template)
+		resp, err := c.exchangeDirect(ctx, transport, probeMsg, probeOptions, nil)
+		result := err == nil && responseHasRRType(resp, probeQtype)
+		cache[canon] = result
+		return result
+	}
+}
+
+func collectPreferredOwners(response *dns.Msg, preferRRType uint16, preferHintKey dns.SVCBKey) map[string]bool {
+	owners := make(map[string]bool)
+	for _, section := range [][]dns.RR{response.Answer, response.Ns, response.Extra} {
+		for _, rr := range section {
+			switch record := rr.(type) {
+			case *dns.A:
+				if preferRRType == dns.TypeA {
+					owners[canonicalDNSName(record.Hdr.Name)] = true
+				}
+			case *dns.AAAA:
+				if preferRRType == dns.TypeAAAA {
+					owners[canonicalDNSName(record.Hdr.Name)] = true
+				}
+			case *dns.HTTPS:
+				if svcbHasKey(record.SVCB.Value, preferHintKey) {
+					owners[canonicalDNSName(record.SVCB.Hdr.Name)] = true
+					if record.SVCB.Target != "" && record.SVCB.Target != "." {
+						owners[canonicalDNSName(record.SVCB.Target)] = true
+					}
+				}
+			case *dns.SVCB:
+				if svcbHasKey(record.Value, preferHintKey) {
+					owners[canonicalDNSName(record.Hdr.Name)] = true
+					if record.Target != "" && record.Target != "." {
+						owners[canonicalDNSName(record.Target)] = true
+					}
+				}
+			}
+		}
+	}
+	return owners
+}
+
+func needsPreferredProbe(response *dns.Msg, strategy C.DomainStrategy) bool {
+	if response == nil {
+		return false
+	}
+	var (
+		preferRRType  uint16
+		preferHintKey dns.SVCBKey
+		dropHintKey   dns.SVCBKey
+	)
+	switch strategy {
+	case C.DomainStrategyPreferIPv4:
+		preferRRType = dns.TypeA
+		preferHintKey = dns.SVCB_IPV4HINT
+		dropHintKey = dns.SVCB_IPV6HINT
+	case C.DomainStrategyPreferIPv6:
+		preferRRType = dns.TypeAAAA
+		preferHintKey = dns.SVCB_IPV6HINT
+		dropHintKey = dns.SVCB_IPV4HINT
+	default:
+		return false
+	}
+	var owners map[string]bool
+	for _, section := range [][]dns.RR{response.Answer, response.Ns, response.Extra} {
+		for _, rr := range section {
+			var (
+				owner  string
+				target string
+				values []dns.SVCBKeyValue
+			)
+			switch record := rr.(type) {
+			case *dns.HTTPS:
+				owner = record.SVCB.Hdr.Name
+				target = record.SVCB.Target
+				values = record.SVCB.Value
+			case *dns.SVCB:
+				owner = record.Hdr.Name
+				target = record.Target
+				values = record.Value
+			default:
+				continue
+			}
+			if !svcbNeedsFilter(values, dropHintKey) {
+				continue
+			}
+			if owners == nil {
+				owners = collectPreferredOwners(response, preferRRType, preferHintKey)
+			}
+			if owners[canonicalDNSName(owner)] {
+				continue
+			}
+			if target != "" && target != "." && owners[canonicalDNSName(target)] {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func filterResponseByStrategy(response *dns.Msg, strategy C.DomainStrategy, hasPreferred func(name string) bool) {
 	if response == nil {
 		return
 	}
 	var (
-		dropRRType  uint16
-		dropHintKey dns.SVCBKey
+		strict        bool
+		preferRRType  uint16
+		dropRRType    uint16
+		preferHintKey dns.SVCBKey
+		dropHintKey   dns.SVCBKey
 	)
 	switch strategy {
 	case C.DomainStrategyIPv4Only:
+		strict = true
 		dropRRType = dns.TypeAAAA
 		dropHintKey = dns.SVCB_IPV6HINT
 	case C.DomainStrategyIPv6Only:
+		strict = true
 		dropRRType = dns.TypeA
+		dropHintKey = dns.SVCB_IPV4HINT
+	case C.DomainStrategyPreferIPv4:
+		preferRRType = dns.TypeA
+		dropRRType = dns.TypeAAAA
+		preferHintKey = dns.SVCB_IPV4HINT
+		dropHintKey = dns.SVCB_IPV6HINT
+	case C.DomainStrategyPreferIPv6:
+		preferRRType = dns.TypeAAAA
+		dropRRType = dns.TypeA
+		preferHintKey = dns.SVCB_IPV6HINT
 		dropHintKey = dns.SVCB_IPV4HINT
 	default:
 		return
 	}
+	var preferredOwners map[string]bool
+	if !strict {
+		preferredOwners = collectPreferredOwners(response, preferRRType, preferHintKey)
+	}
+	ownerHasPreferred := func(owner, target string) bool {
+		if strict {
+			return true
+		}
+		canonOwner := canonicalDNSName(owner)
+		if preferredOwners[canonOwner] {
+			return true
+		}
+		probeName := canonOwner
+		if target != "" && target != "." {
+			canonTarget := canonicalDNSName(target)
+			if preferredOwners[canonTarget] {
+				preferredOwners[canonOwner] = true
+				return true
+			}
+			probeName = canonTarget
+		}
+		if hasPreferred == nil {
+			return false
+		}
+		if hasPreferred(probeName) {
+			preferredOwners[probeName] = true
+			preferredOwners[canonOwner] = true
+			return true
+		}
+		return false
+	}
+
 	var modifiedTypes map[uint16]bool
 	markModified := func(rrtype uint16) {
 		if modifiedTypes == nil {
@@ -711,28 +1011,32 @@ func filterResponseByStrategy(response *dns.Msg, strategy C.DomainStrategy) {
 			)
 			switch record := rr.(type) {
 			case *dns.A:
-				if dropRRType == dns.TypeA {
+				if dropRRType == dns.TypeA && (strict || preferredOwners[canonicalDNSName(record.Hdr.Name)]) {
 					keep = false
 					markModified(dns.TypeA)
 				}
 			case *dns.AAAA:
-				if dropRRType == dns.TypeAAAA {
+				if dropRRType == dns.TypeAAAA && (strict || preferredOwners[canonicalDNSName(record.Hdr.Name)]) {
 					keep = false
 					markModified(dns.TypeAAAA)
 				}
 			case *dns.HTTPS:
-				if newValues, ok := filterSVCBValues(record.SVCB.Value, dropHintKey); ok {
-					cloned := *record
-					cloned.SVCB.Value = newValues
-					replacement = &cloned
-					markModified(dns.TypeHTTPS)
+				if svcbNeedsFilter(record.SVCB.Value, dropHintKey) && ownerHasPreferred(record.SVCB.Hdr.Name, record.SVCB.Target) {
+					if newValues, ok := filterSVCBValues(record.SVCB.Value, dropHintKey); ok {
+						cloned := *record
+						cloned.SVCB.Value = newValues
+						replacement = &cloned
+						markModified(dns.TypeHTTPS)
+					}
 				}
 			case *dns.SVCB:
-				if newValues, ok := filterSVCBValues(record.Value, dropHintKey); ok {
-					cloned := *record
-					cloned.Value = newValues
-					replacement = &cloned
-					markModified(dns.TypeSVCB)
+				if svcbNeedsFilter(record.Value, dropHintKey) && ownerHasPreferred(record.Hdr.Name, record.Target) {
+					if newValues, ok := filterSVCBValues(record.Value, dropHintKey); ok {
+						cloned := *record
+						cloned.Value = newValues
+						replacement = &cloned
+						markModified(dns.TypeSVCB)
+					}
 				}
 			}
 			if !keep || replacement != rr {
@@ -776,26 +1080,33 @@ func filterResponseByStrategy(response *dns.Msg, strategy C.DomainStrategy) {
 	response.Extra = stripRRSIG(response.Extra)
 }
 
-func filterSVCBValues(values []dns.SVCBKeyValue, dropHintKey dns.SVCBKey) ([]dns.SVCBKeyValue, bool) {
-	needsFilter := false
+func svcbHasKey(values []dns.SVCBKeyValue, key dns.SVCBKey) bool {
+	for _, kv := range values {
+		if kv.Key() == key {
+			return true
+		}
+	}
+	return false
+}
+
+func svcbNeedsFilter(values []dns.SVCBKeyValue, dropHintKey dns.SVCBKey) bool {
 	for _, kv := range values {
 		if kv.Key() == dropHintKey {
-			needsFilter = true
-			break
+			return true
 		}
 		if mandatory, isMandatory := kv.(*dns.SVCBMandatory); isMandatory {
 			for _, code := range mandatory.Code {
 				if code == dropHintKey {
-					needsFilter = true
-					break
+					return true
 				}
-			}
-			if needsFilter {
-				break
 			}
 		}
 	}
-	if !needsFilter {
+	return false
+}
+
+func filterSVCBValues(values []dns.SVCBKeyValue, dropHintKey dns.SVCBKey) ([]dns.SVCBKeyValue, bool) {
+	if !svcbNeedsFilter(values, dropHintKey) {
 		return values, false
 	}
 	filtered := make([]dns.SVCBKeyValue, 0, len(values))

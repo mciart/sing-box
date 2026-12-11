@@ -580,9 +580,10 @@ func (r *Router) finalizeExchangeOptions(options adapter.DNSQueryOptions) adapte
 	return options
 }
 
-func (r *Router) applyStrategyToRespondedMessage(request *mDNS.Msg, response *mDNS.Msg, options adapter.DNSQueryOptions) *mDNS.Msg {
-	strategy := r.finalizeExchangeOptions(options).Strategy
-	if strategy != C.DomainStrategyIPv4Only && strategy != C.DomainStrategyIPv6Only {
+func (r *Router) applyStrategyToRespondedMessage(ctx context.Context, transport adapter.DNSTransport, request *mDNS.Msg, response *mDNS.Msg, options adapter.DNSQueryOptions) *mDNS.Msg {
+	finalOptions := r.finalizeExchangeOptions(options)
+	strategy := finalOptions.Strategy
+	if strategy == C.DomainStrategyAsIS {
 		return response
 	}
 	if len(request.Question) > 0 {
@@ -590,9 +591,39 @@ func (r *Router) applyStrategyToRespondedMessage(request *mDNS.Msg, response *mD
 		if qtype == mDNS.TypeA && strategy == C.DomainStrategyIPv6Only || qtype == mDNS.TypeAAAA && strategy == C.DomainStrategyIPv4Only {
 			return FixedResponseStatus(request, mDNS.RcodeSuccess)
 		}
+		if !isLookupPreserveFallback(ctx) && transport != nil && r.client != nil {
+			if probeQtype, needCheck := preferredCounterpartQtype(qtype, strategy); needCheck {
+				probeMsg := newPreferredProbeMessage(request.Question[0].Name, probeQtype, request)
+				probeOptions := finalOptions
+				probeOptions.Strategy = C.DomainStrategyAsIS
+				probeResp, probeErr := r.client.Exchange(ctx, transport, probeMsg, probeOptions, nil)
+				if probeErr == nil && responseHasRRType(probeResp, probeQtype) {
+					return FixedResponseStatus(request, mDNS.RcodeSuccess)
+				}
+			}
+		}
 	}
 	filtered := response.Copy()
-	filterResponseByStrategy(filtered, strategy)
+	var hasPreferred func(string) bool
+	if needsPreferredProbe(filtered, strategy) && transport != nil && r.client != nil {
+		if probeQtype, ok := preferredQtypeForStrategy(strategy); ok {
+			probeOptions := finalOptions
+			probeOptions.Strategy = C.DomainStrategyAsIS
+			probed := make(map[string]bool)
+			hasPreferred = func(name string) bool {
+				canon := canonicalDNSName(name)
+				if result, loaded := probed[canon]; loaded {
+					return result
+				}
+				probeMsg := newPreferredProbeMessage(canon, probeQtype, request)
+				probeResp, probeErr := r.client.Exchange(ctx, transport, probeMsg, probeOptions, nil)
+				result := probeErr == nil && responseHasRRType(probeResp, probeQtype)
+				probed[canon] = result
+				return result
+			}
+		}
+	}
+	filterResponseByStrategy(filtered, strategy, hasPreferred)
 	return filtered
 }
 
@@ -712,9 +743,10 @@ func (r *Router) walkDNSRules(ctx context.Context, rules []adapter.DNSRule, mess
 						err: E.New(dnsRespondMissingResponseMessage),
 					}, nil
 				}
+				transport := state.namedTransports[responseTag]
 				return exchangeWithRulesResult{
-					response:  r.applyStrategyToRespondedMessage(message, namedResponse, state.effectiveOptions),
-					transport: state.namedTransports[responseTag],
+					response:  r.applyStrategyToRespondedMessage(ctx, transport, message, namedResponse, state.effectiveOptions),
+					transport: transport,
 				}, nil
 			}
 			if !hasBindings {
@@ -729,7 +761,7 @@ func (r *Router) walkDNSRules(ctx context.Context, rules []adapter.DNSRule, mess
 				}, nil
 			}
 			return exchangeWithRulesResult{
-				response:  r.applyStrategyToRespondedMessage(message, response, state.effectiveOptions),
+				response:  r.applyStrategyToRespondedMessage(ctx, state.anonymousFuture.transport, message, response, state.effectiveOptions),
 				transport: state.anonymousFuture.transport,
 			}, nil
 		case *R.RuleActionDNSRoute:
@@ -882,7 +914,7 @@ func (r *Router) sweepArmedDNSRules(ctx context.Context, message *mDNS.Msg, stat
 				}, nil, true
 			}
 			return exchangeWithRulesResult{
-				response:  r.applyStrategyToRespondedMessage(message, response, armed.options),
+				response:  r.applyStrategyToRespondedMessage(ctx, transport, message, response, armed.options),
 				transport: transport,
 			}, nil, true
 		case *R.RuleActionDNSRoute:
@@ -1020,6 +1052,9 @@ func (r *Router) lookupWithRules(ctx context.Context, rules []adapter.DNSRule, d
 	}
 	if strategy == C.DomainStrategyIPv6Only {
 		return r.lookupWithRulesType(ctx, rules, domain, mDNS.TypeAAAA, lookupOptions)
+	}
+	if strategy == C.DomainStrategyPreferIPv4 || strategy == C.DomainStrategyPreferIPv6 {
+		ctx = contextWithLookupPreserveFallback(ctx)
 	}
 	var (
 		response4 []netip.Addr

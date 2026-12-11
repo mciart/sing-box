@@ -123,7 +123,7 @@ func TestFilterResponseHTTPSAndSVCBMandatory(t *testing.T) {
 
 	// IPv6Only: strip ipv4hint, remove ipv4hint from mandatory (keeping alpn), strip Extra A, clear AD & affected RRSIGs
 	v6Msg := buildMsg()
-	filterResponseByStrategy(v6Msg, C.DomainStrategyIPv6Only)
+	filterResponseByStrategy(v6Msg, C.DomainStrategyIPv6Only, nil)
 	require.False(t, v6Msg.AuthenticatedData)
 	require.Len(t, v6Msg.Answer, 2) // HTTPS + unaffected CNAME RRSIG
 	httpsRR, ok := v6Msg.Answer[0].(*dns.HTTPS)
@@ -158,7 +158,7 @@ func TestFilterResponseHTTPSAndSVCBMandatory(t *testing.T) {
 
 	// IPv4Only: strip ipv6hint, strip Extra AAAA, keep ipv4hint & mandatory unchanged
 	v4Msg := buildMsg()
-	filterResponseByStrategy(v4Msg, C.DomainStrategyIPv4Only)
+	filterResponseByStrategy(v4Msg, C.DomainStrategyIPv4Only, nil)
 	require.False(t, v4Msg.AuthenticatedData)
 	httpsRR4 := v4Msg.Answer[0].(*dns.HTTPS)
 	var keys4 []dns.SVCBKey
@@ -193,7 +193,7 @@ func TestFilterResponseSVCBAndEmptyMandatoryRemoved(t *testing.T) {
 		},
 	}
 
-	filterResponseByStrategy(msg, C.DomainStrategyIPv4Only)
+	filterResponseByStrategy(msg, C.DomainStrategyIPv4Only, nil)
 	require.False(t, msg.AuthenticatedData)
 	require.Len(t, msg.Answer, 1) // RRSIG(SVCB) removed
 	svcbRR := msg.Answer[0].(*dns.SVCB)
@@ -229,7 +229,7 @@ func TestFilterResponseNoModificationPreservesDNSSEC(t *testing.T) {
 		},
 	}
 
-	filterResponseByStrategy(msg, C.DomainStrategyIPv6Only)
+	filterResponseByStrategy(msg, C.DomainStrategyIPv6Only, nil)
 	require.True(t, msg.AuthenticatedData)
 	require.Len(t, msg.Answer, 2)
 	require.Len(t, msg.Extra, 1)
@@ -254,7 +254,7 @@ func TestFilterResponseSRVExtraAndANYAnswer(t *testing.T) {
 			makeAAAARecord("srv.example.com.", "2001:db8::1"),
 		},
 	}
-	filterResponseByStrategy(srvMsg, C.DomainStrategyIPv6Only)
+	filterResponseByStrategy(srvMsg, C.DomainStrategyIPv6Only, nil)
 	require.False(t, srvMsg.AuthenticatedData)
 	require.Len(t, srvMsg.Answer, 1)
 	require.Len(t, srvMsg.Extra, 1)
@@ -270,7 +270,7 @@ func TestFilterResponseSRVExtraAndANYAnswer(t *testing.T) {
 			makeAAAARecord("example.com.", "2001:db8::1"),
 		},
 	}
-	filterResponseByStrategy(anyMsg, C.DomainStrategyIPv4Only)
+	filterResponseByStrategy(anyMsg, C.DomainStrategyIPv4Only, nil)
 	require.Len(t, anyMsg.Answer, 1)
 	_, ok = anyMsg.Answer[0].(*dns.A)
 	require.True(t, ok)
@@ -427,7 +427,7 @@ func TestApplyStrategyToRespondedMessage(t *testing.T) {
 		},
 	}
 
-	filtered := router.applyStrategyToRespondedMessage(reqHTTPS, raw, adapter.DNSQueryOptions{Strategy: C.DomainStrategyIPv6Only})
+	filtered := router.applyStrategyToRespondedMessage(t.Context(), nil, reqHTTPS, raw, adapter.DNSQueryOptions{Strategy: C.DomainStrategyIPv6Only})
 	require.False(t, filtered.AuthenticatedData)
 	require.Len(t, filtered.Answer[0].(*dns.HTTPS).SVCB.Value, 1)
 	require.Equal(t, dns.SVCB_IPV6HINT, filtered.Answer[0].(*dns.HTTPS).SVCB.Value[0].Key())
@@ -445,7 +445,245 @@ func TestApplyStrategyToRespondedMessage(t *testing.T) {
 		Question: reqA.Question,
 		Answer:   []dns.RR{makeARecord("example.com.", "1.1.1.1")},
 	}
-	filteredA := router.applyStrategyToRespondedMessage(reqA, rawA, adapter.DNSQueryOptions{Strategy: C.DomainStrategyIPv6Only})
+	filteredA := router.applyStrategyToRespondedMessage(t.Context(), nil, reqA, rawA, adapter.DNSQueryOptions{Strategy: C.DomainStrategyIPv6Only})
 	require.Equal(t, dns.RcodeSuccess, filteredA.Rcode)
 	require.Empty(t, filteredA.Answer)
+}
+
+func TestPreferIPv4AndPreferIPv6AddressQueries(t *testing.T) {
+	t.Parallel()
+
+	transport := &stubStrategyTransport{
+		tag: "upstream",
+		build: func(req *dns.Msg) *dns.Msg {
+			q := req.Question[0]
+			resp := &dns.Msg{
+				MsgHdr:   dns.MsgHdr{Id: req.Id, Response: true, Rcode: dns.RcodeSuccess},
+				Question: req.Question,
+			}
+			switch q.Name {
+			case "dual.example.com.":
+				if q.Qtype == dns.TypeA {
+					resp.Answer = []dns.RR{makeARecord(q.Name, "1.1.1.1")}
+				} else if q.Qtype == dns.TypeAAAA {
+					resp.Answer = []dns.RR{makeAAAARecord(q.Name, "2606:4700::1")}
+				}
+			case "v4only.example.com.":
+				if q.Qtype == dns.TypeA {
+					resp.Answer = []dns.RR{makeARecord(q.Name, "1.1.1.2")}
+				}
+			case "v6only.example.com.":
+				if q.Qtype == dns.TypeAAAA {
+					resp.Answer = []dns.RR{makeAAAARecord(q.Name, "2606:4700::2")}
+				}
+			}
+			return resp
+		},
+	}
+
+	client := NewClient(ClientOptions{Context: t.Context()})
+
+	exchangeSync := func(name string, qtype uint16, strategy C.DomainStrategy) *dns.Msg {
+		req := &dns.Msg{
+			MsgHdr:   dns.MsgHdr{Id: 1, RecursionDesired: true},
+			Question: []dns.Question{{Name: name, Qtype: qtype, Qclass: dns.ClassINET}},
+		}
+		resp, err := client.Exchange(t.Context(), transport, req, adapter.DNSQueryOptions{Strategy: strategy}, nil)
+		require.NoError(t, err)
+		return resp
+	}
+
+	exchangeAsync := func(name string, qtype uint16, strategy C.DomainStrategy) *dns.Msg {
+		req := &dns.Msg{
+			MsgHdr:   dns.MsgHdr{Id: 2, RecursionDesired: true},
+			Question: []dns.Question{{Name: name, Qtype: qtype, Qclass: dns.ClassINET}},
+		}
+		done := make(chan *dns.Msg, 1)
+		client.ExchangeAsync(t.Context(), transport, req, adapter.DNSQueryOptions{Strategy: strategy}, nil, func(resp *dns.Msg, err error) {
+			require.NoError(t, err)
+			done <- resp
+		})
+		return <-done
+	}
+
+	// Dual-stack under PreferIPv6: A is suppressed, AAAA is returned
+	require.Empty(t, exchangeSync("dual.example.com.", dns.TypeA, C.DomainStrategyPreferIPv6).Answer)
+	require.Empty(t, exchangeAsync("dual.example.com.", dns.TypeA, C.DomainStrategyPreferIPv6).Answer)
+	require.Len(t, exchangeSync("dual.example.com.", dns.TypeAAAA, C.DomainStrategyPreferIPv6).Answer, 1)
+
+	// IPv4-only under PreferIPv6: A falls back and returns IPv4!
+	require.Len(t, exchangeSync("v4only.example.com.", dns.TypeA, C.DomainStrategyPreferIPv6).Answer, 1)
+	require.Len(t, exchangeAsync("v4only.example.com.", dns.TypeA, C.DomainStrategyPreferIPv6).Answer, 1)
+
+	// Dual-stack under PreferIPv4: AAAA is suppressed, A is returned
+	require.Empty(t, exchangeSync("dual.example.com.", dns.TypeAAAA, C.DomainStrategyPreferIPv4).Answer)
+	require.Empty(t, exchangeAsync("dual.example.com.", dns.TypeAAAA, C.DomainStrategyPreferIPv4).Answer)
+	require.Len(t, exchangeSync("dual.example.com.", dns.TypeA, C.DomainStrategyPreferIPv4).Answer, 1)
+
+	// IPv6-only under PreferIPv4: AAAA falls back and returns IPv6!
+	require.Len(t, exchangeSync("v6only.example.com.", dns.TypeAAAA, C.DomainStrategyPreferIPv4).Answer, 1)
+	require.Len(t, exchangeAsync("v6only.example.com.", dns.TypeAAAA, C.DomainStrategyPreferIPv4).Answer, 1)
+
+	// Internal Client.Lookup still preserves fallback sorted after preferred!
+	addrsV4First, err := client.Lookup(t.Context(), transport, "dual.example.com", adapter.DNSQueryOptions{Strategy: C.DomainStrategyPreferIPv4}, nil)
+	require.NoError(t, err)
+	require.Len(t, addrsV4First, 2)
+	require.True(t, addrsV4First[0].Is4())
+	require.True(t, addrsV4First[1].Is6())
+
+	addrsV6First, err := client.Lookup(t.Context(), transport, "dual.example.com", adapter.DNSQueryOptions{Strategy: C.DomainStrategyPreferIPv6}, nil)
+	require.NoError(t, err)
+	require.Len(t, addrsV6First, 2)
+	require.True(t, addrsV6First[0].Is6())
+	require.True(t, addrsV6First[1].Is4())
+}
+
+func TestPreferStrategyHTTPSProbingAndFallback(t *testing.T) {
+	t.Parallel()
+
+	transport := &stubStrategyTransport{
+		tag: "upstream",
+		build: func(req *dns.Msg) *dns.Msg {
+			q := req.Question[0]
+			resp := &dns.Msg{
+				MsgHdr:            dns.MsgHdr{Id: req.Id, Response: true, AuthenticatedData: true, Rcode: dns.RcodeSuccess},
+				Question:          req.Question,
+			}
+			switch q.Name {
+			case "dual-hint.example.com.":
+				if q.Qtype == dns.TypeHTTPS {
+					resp.Answer = []dns.RR{
+						makeHTTPSRecord(q.Name,
+							&dns.SVCBMandatory{Code: []dns.SVCBKey{dns.SVCB_ALPN, dns.SVCB_IPV4HINT}},
+							&dns.SVCBAlpn{Alpn: []string{"h3"}},
+							&dns.SVCBIPv4Hint{Hint: []net.IP{net.ParseIP("1.1.1.1").To4()}},
+							&dns.SVCBIPv6Hint{Hint: []net.IP{net.ParseIP("2606:4700::1")}},
+						),
+						makeRRSIGRecord(q.Name, dns.TypeHTTPS),
+					}
+					resp.Extra = []dns.RR{
+						makeARecord(q.Name, "1.1.1.1"),
+						makeAAAARecord(q.Name, "2606:4700::1"),
+					}
+				}
+			case "single-hint-dual.example.com.":
+				switch q.Qtype {
+				case dns.TypeHTTPS:
+					// HTTPS only includes ipv4hint, but domain DOES have AAAA!
+					resp.Answer = []dns.RR{
+						makeHTTPSRecord(q.Name,
+							&dns.SVCBAlpn{Alpn: []string{"h3"}},
+							&dns.SVCBIPv4Hint{Hint: []net.IP{net.ParseIP("1.1.1.3").To4()}},
+						),
+						makeRRSIGRecord(q.Name, dns.TypeHTTPS),
+					}
+					resp.Extra = []dns.RR{makeARecord(q.Name, "1.1.1.3")}
+				case dns.TypeAAAA:
+					resp.Answer = []dns.RR{makeAAAARecord(q.Name, "2606:4700::3")}
+				}
+			case "v4only-https.example.com.":
+				if q.Qtype == dns.TypeHTTPS {
+					resp.Answer = []dns.RR{
+						makeHTTPSRecord(q.Name,
+							&dns.SVCBAlpn{Alpn: []string{"h3"}},
+							&dns.SVCBIPv4Hint{Hint: []net.IP{net.ParseIP("1.1.1.4").To4()}},
+						),
+						makeRRSIGRecord(q.Name, dns.TypeHTTPS),
+					}
+					resp.Extra = []dns.RR{makeARecord(q.Name, "1.1.1.4")}
+				}
+			}
+			return resp
+		},
+	}
+
+	client := NewClient(ClientOptions{Context: t.Context()})
+
+	queryHTTPS := func(name string, strategy C.DomainStrategy, async bool) *dns.Msg {
+		req := &dns.Msg{
+			MsgHdr:   dns.MsgHdr{Id: 10, RecursionDesired: true},
+			Question: []dns.Question{{Name: name, Qtype: dns.TypeHTTPS, Qclass: dns.ClassINET}},
+		}
+		if !async {
+			resp, err := client.Exchange(t.Context(), transport, req, adapter.DNSQueryOptions{Strategy: strategy}, nil)
+			require.NoError(t, err)
+			return resp
+		}
+		done := make(chan *dns.Msg, 1)
+		client.ExchangeAsync(t.Context(), transport, req, adapter.DNSQueryOptions{Strategy: strategy}, nil, func(resp *dns.Msg, err error) {
+			require.NoError(t, err)
+			done <- resp
+		})
+		return <-done
+	}
+
+	// 1. Dual-hint record under PreferIPv6: strips ipv4hint & Extra A immediately with ZERO extra probe!
+	callsBefore := transport.calls.Load()
+	respDual := queryHTTPS("dual-hint.example.com.", C.DomainStrategyPreferIPv6, false)
+	require.Equal(t, callsBefore+1, transport.calls.Load())
+	require.False(t, respDual.AuthenticatedData)
+	require.Len(t, respDual.Answer, 1) // RRSIG(HTTPS) stripped
+	httpsDual := respDual.Answer[0].(*dns.HTTPS)
+	for _, kv := range httpsDual.SVCB.Value {
+		require.NotEqual(t, dns.SVCB_IPV4HINT, kv.Key())
+		if m, ok := kv.(*dns.SVCBMandatory); ok {
+			require.Equal(t, []dns.SVCBKey{dns.SVCB_ALPN}, m.Code)
+		}
+	}
+	require.Len(t, respDual.Extra, 1)
+	_, isAAAA := respDual.Extra[0].(*dns.AAAA)
+	require.True(t, isAAAA)
+
+	// Same cache entry under PreferIPv4 returns ipv4hint + Extra A!
+	respDualV4 := queryHTTPS("dual-hint.example.com.", C.DomainStrategyPreferIPv4, true)
+	require.Equal(t, callsBefore+1, transport.calls.Load()) // cache hit!
+	httpsDualV4 := respDualV4.Answer[0].(*dns.HTTPS)
+	for _, kv := range httpsDualV4.SVCB.Value {
+		require.NotEqual(t, dns.SVCB_IPV6HINT, kv.Key())
+	}
+	require.Len(t, respDualV4.Extra, 1)
+	_, isA := respDualV4.Extra[0].(*dns.A)
+	require.True(t, isA)
+
+	// 2. Single-hint HTTPS on dual-stack domain under PreferIPv6 (async + cache hit): probes AAAA -> strips ipv4hint & Extra A!
+	respSingleDual := queryHTTPS("single-hint-dual.example.com.", C.DomainStrategyPreferIPv6, true)
+	require.False(t, respSingleDual.AuthenticatedData)
+	require.Len(t, respSingleDual.Answer[0].(*dns.HTTPS).SVCB.Value, 1) // only alpn kept
+	require.Empty(t, respSingleDual.Extra)
+
+	// Cache hit on single-hint-dual via ExchangeAsync also strips ipv4hint!
+	respSingleDualCached := queryHTTPS("single-hint-dual.example.com.", C.DomainStrategyPreferIPv6, true)
+	require.Len(t, respSingleDualCached.Answer[0].(*dns.HTTPS).SVCB.Value, 1)
+	require.Empty(t, respSingleDualCached.Extra)
+
+	// 3. Truly IPv4-only HTTPS under PreferIPv6: probes AAAA (empty) -> KEEPS ipv4hint, Extra A, AD=true, RRSIG!
+	respV4Only := queryHTTPS("v4only-https.example.com.", C.DomainStrategyPreferIPv6, true)
+	require.True(t, respV4Only.AuthenticatedData)
+	require.Len(t, respV4Only.Answer, 2) // HTTPS + RRSIG preserved
+	require.Len(t, respV4Only.Answer[0].(*dns.HTTPS).SVCB.Value, 2) // alpn + ipv4hint preserved
+	require.Len(t, respV4Only.Extra, 1)
+}
+
+func TestPreferStrategySRVExtraPerOwner(t *testing.T) {
+	t.Parallel()
+
+	// SRV with two targets in Extra: dual.example.com (both A+AAAA) and v4only.example.com (only A)
+	msg := &dns.Msg{
+		MsgHdr:   dns.MsgHdr{Response: true, AuthenticatedData: true, Rcode: dns.RcodeSuccess},
+		Question: []dns.Question{{Name: "_http._tcp.example.com.", Qtype: dns.TypeSRV, Qclass: dns.ClassINET}},
+		Extra: []dns.RR{
+			makeARecord("dual.example.com.", "192.0.2.1"),
+			makeAAAARecord("dual.example.com.", "2001:db8::1"),
+			makeARecord("v4only.example.com.", "192.0.2.2"),
+		},
+	}
+	filterResponseByStrategy(msg, C.DomainStrategyPreferIPv6, nil)
+	require.False(t, msg.AuthenticatedData)
+	// dual.example.com drops A (has AAAA), v4only.example.com keeps A (no AAAA)
+	require.Len(t, msg.Extra, 2)
+	_, ok := msg.Extra[0].(*dns.AAAA)
+	require.True(t, ok)
+	aRec, ok := msg.Extra[1].(*dns.A)
+	require.True(t, ok)
+	require.Equal(t, "v4only.example.com.", aRec.Hdr.Name)
 }
