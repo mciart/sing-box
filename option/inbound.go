@@ -2,6 +2,9 @@ package option
 
 import (
 	"context"
+	"net/netip"
+	"reflect"
+	"slices"
 	"time"
 
 	C "github.com/sagernet/sing-box/constant"
@@ -77,8 +80,8 @@ type InboundOptions struct {
 }
 
 type ListenOptions struct {
-	Listen               *badoption.Addr    `json:"listen,omitempty"`
-	ListenPort           uint16             `json:"listen_port,omitempty"`
+	Listen               badoption.Listable[badoption.Addr] `json:"listen,omitempty"`
+	ListenPort           uint16                             `json:"listen_port,omitempty"`
 	BindInterface        string             `json:"bind_interface,omitempty"`
 	RoutingMark          FwMark             `json:"routing_mark,omitempty"`
 	ReuseAddr            bool               `json:"reuse_addr,omitempty"`
@@ -100,6 +103,39 @@ type ListenOptions struct {
 	// Legacy inbound fields are rejected since sing-box 1.13.0.
 	//nolint:staticcheck
 	InboundOptions `schema:"omit"`
+}
+
+func (o ListenOptions) ListenAddresses(defaultAddress netip.Addr) []netip.Addr {
+	if len(o.Listen) == 0 {
+		return []netip.Addr{defaultAddress}
+	}
+	addresses := make([]netip.Addr, 0, len(o.Listen))
+	seen := make(map[netip.Addr]struct{}, len(o.Listen))
+	for _, raw := range o.Listen {
+		addr := raw.Build(defaultAddress)
+		if _, exists := seen[addr]; exists {
+			continue
+		}
+		seen[addr] = struct{}{}
+		addresses = append(addresses, addr)
+	}
+	return addresses
+}
+
+func (o ListenOptions) PrimaryListenAddress(defaultAddress netip.Addr) netip.Addr {
+	if len(o.Listen) == 0 {
+		return defaultAddress
+	}
+	return o.Listen[0].Build(defaultAddress)
+}
+
+func (o ListenOptions) Equal(other ListenOptions) bool {
+	if !slices.Equal(o.Listen, other.Listen) {
+		return false
+	}
+	o.Listen = nil
+	other.Listen = nil
+	return reflect.DeepEqual(o, other)
 }
 
 type UDPNATBehavior uint8

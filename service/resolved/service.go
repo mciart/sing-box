@@ -229,7 +229,7 @@ func (i *Service) exchangePacket0(ctx context.Context, buffer *buf.Buffer, oob [
 		return err
 	}
 	defer responseBuffer.Release()
-	_, _, err = i.listener.UDPConn().WriteMsgUDPAddrPort(responseBuffer.Bytes(), oob, source.AddrPort())
+	_, _, err = i.listener.UDPConnForDestination(source.AddrPort()).WriteMsgUDPAddrPort(responseBuffer.Bytes(), oob, source.AddrPort())
 	return err
 }
 
