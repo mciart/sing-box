@@ -7,6 +7,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -26,13 +27,7 @@ func (l *Listener) ListenUDP() (net.PacketConn, error) {
 }
 
 func (l *Listener) ListenUDPWithConfig(listenConfig net.ListenConfig) (net.PacketConn, error) {
-	bindAddr := M.SocksaddrFrom(l.listenOptions.Listen.Build(netip.AddrFrom4([4]byte{127, 0, 0, 1})), l.listenOptions.ListenPort)
-	var followInterface func(conn syscall.Conn)
-	if l.listenOptions.BindInterface != "" {
-		var bindFunc control.Func
-		bindFunc, followInterface = l.followBindInterface()
-		listenConfig.Control = control.Append(listenConfig.Control, bindFunc)
-	}
+	addresses := l.listenOptions.ListenAddresses(netip.AddrFrom4([4]byte{127, 0, 0, 1}))
 	if l.listenOptions.RoutingMark != 0 {
 		listenConfig.Control = control.Append(listenConfig.Control, control.RoutingMark(uint32(l.listenOptions.RoutingMark)))
 	}
@@ -57,19 +52,63 @@ func (l *Listener) ListenUDPWithConfig(listenConfig net.ListenConfig) (net.Packe
 			})
 		})
 	}
-	udpConn, err := ListenNetworkNamespace[net.PacketConn](l.ctx, l.listenOptions.NetNs, func() (net.PacketConn, error) {
+	if len(addresses) == 1 {
+		bindAddr := M.SocksaddrFrom(addresses[0], l.listenOptions.ListenPort)
+		udpConn, err := l.listenUDPSingle(bindAddr, listenConfig)
+		if err != nil {
+			return nil, err
+		}
+		l.udpConn = udpConn
+		l.udpConns = []*net.UDPConn{udpConn}
+		l.udpAddr = bindAddr
+		return udpConn, nil
+	}
+	udpConns := make([]*net.UDPConn, 0, len(addresses))
+	listenPort := l.listenOptions.ListenPort
+	var firstBindAddr M.Socksaddr
+	for index, addr := range addresses {
+		bindAddr := M.SocksaddrFrom(addr, listenPort)
+		udpConn, err := l.listenUDPSingle(bindAddr, listenConfig)
+		if err != nil {
+			for _, existing := range udpConns {
+				_ = existing.Close()
+			}
+			return nil, err
+		}
+		if index == 0 {
+			firstBindAddr = M.SocksaddrFromNet(udpConn.LocalAddr()).Unwrap()
+			if listenPort == 0 {
+				listenPort = firstBindAddr.Port
+			}
+		}
+		udpConns = append(udpConns, udpConn)
+	}
+	l.udpConn = udpConns[0]
+	l.udpConns = udpConns
+	l.udpAddr = firstBindAddr
+	l.udpPeerConn = make(map[netip.AddrPort]int)
+	return newMultiPacketConn(udpConns), nil
+}
+
+func (l *Listener) listenUDPSingle(bindAddr M.Socksaddr, listenConfig net.ListenConfig) (*net.UDPConn, error) {
+	var followInterface func(conn syscall.Conn)
+	if l.listenOptions.BindInterface != "" {
+		var bindFunc control.Func
+		bindFunc, followInterface = l.followBindInterface()
+		listenConfig.Control = control.Append(listenConfig.Control, bindFunc)
+	}
+	packetConn, err := ListenNetworkNamespace[net.PacketConn](l.ctx, l.listenOptions.NetNs, func() (net.PacketConn, error) {
 		return listenConfig.ListenPacket(l.ctx, M.NetworkFromNetAddr(N.NetworkUDP, bindAddr.Addr), bindAddr.String())
 	})
 	if err != nil {
 		return nil, err
 	}
-	l.udpConn = udpConn.(*net.UDPConn)
-	l.udpAddr = bindAddr
+	udpConn := packetConn.(*net.UDPConn)
 	if followInterface != nil {
-		followInterface(l.udpConn)
+		followInterface(udpConn)
 	}
 	l.logger.Info("udp server started at ", udpConn.LocalAddr())
-	return udpConn, err
+	return udpConn, nil
 }
 
 func (l *Listener) DialContext(dialer net.Dialer, ctx context.Context, network string, address string) (net.Conn, error) {
@@ -108,6 +147,105 @@ func (l *Listener) UDPAddr() M.Socksaddr {
 
 func (l *Listener) PacketWriter() N.PacketWriter {
 	return (*packetWriter)(l)
+}
+
+func (l *Listener) loopUDPInMulti() {
+	defer close(l.packetOutboundClosed)
+	var wg sync.WaitGroup
+	for index, conn := range l.udpConns {
+		wg.Add(1)
+		go func(connIndex int, udpConn *net.UDPConn) {
+			defer wg.Done()
+			l.loopUDPInConn(connIndex, udpConn)
+		}(index, conn)
+	}
+	wg.Wait()
+}
+
+func (l *Listener) recordUDPPeer(source M.Socksaddr, index int) {
+	if !source.IsValid() || !source.IsIP() {
+		return
+	}
+	addrPort := netip.AddrPortFrom(source.Addr.Unmap(), source.Port)
+	l.udpPeerAccess.Lock()
+	if len(l.udpPeerConn) >= multiPacketPeerCacheLimit {
+		clear(l.udpPeerConn)
+	}
+	l.udpPeerConn[addrPort] = index
+	l.udpPeerAccess.Unlock()
+}
+
+func (l *Listener) loopUDPInConn(connIndex int, udpConn *net.UDPConn) {
+	var (
+		buffer    *buf.Buffer
+		readCount int
+	)
+	if !l.threadUnsafePacketWriter {
+		buffer = buf.NewPacket()
+		defer buffer.Release()
+		buffer.IncRef()
+		defer buffer.DecRef()
+	}
+	if l.oobPacketHandler != nil {
+		oob := make([]byte, 1024)
+		for {
+			if l.threadUnsafePacketWriter {
+				buffer = buf.NewPacket()
+			} else {
+				buffer.Reset()
+			}
+			n, oobN, _, addr, err := udpConn.ReadMsgUDPAddrPort(buffer.FreeBytes(), oob)
+			if err != nil {
+				if l.threadUnsafePacketWriter {
+					buffer.Release()
+				}
+				if l.shutdown.Load() && E.IsClosed(err) {
+					return
+				}
+				udpConn.Close()
+				l.logger.Error("udp listener closed: ", err)
+				return
+			}
+			buffer.Truncate(n)
+			source := M.SocksaddrFromNetIP(addr).Unwrap()
+			l.recordUDPPeer(source, connIndex)
+			l.oobPacketHandler.NewPacket(buffer, oob[:oobN], source)
+			readCount++
+			if readCount == sBufio.DefaultPacketReadBatchSize {
+				readCount = 0
+				runtime.Gosched()
+			}
+		}
+	} else {
+		for {
+			if l.threadUnsafePacketWriter {
+				buffer = buf.NewPacket()
+			} else {
+				buffer.Reset()
+			}
+			n, addr, err := udpConn.ReadFromUDPAddrPort(buffer.FreeBytes())
+			if err != nil {
+				if l.threadUnsafePacketWriter {
+					buffer.Release()
+				}
+				if l.shutdown.Load() && E.IsClosed(err) {
+					return
+				}
+				udpConn.Close()
+				l.logger.Error("udp listener closed: ", err)
+				return
+			}
+			buffer.Truncate(n)
+			source := M.SocksaddrFromNetIP(addr).Unwrap()
+			l.recordUDPPeer(source, connIndex)
+			l.packetHandler.NewPacket(buffer, source)
+			readCount++
+			if readCount == sBufio.DefaultPacketReadBatchSize {
+				readCount = 0
+				runtime.Gosched()
+			}
+		}
+	}
 }
 
 func (l *Listener) loopUDPIn() {
@@ -214,6 +352,10 @@ func (l *Listener) loopUDPInBatch(handler adapter.PacketBatchHandler, readWaiter
 }
 
 func (l *Listener) loopUDPOut() {
+	if len(l.udpConns) > 1 {
+		l.loopUDPOutMulti()
+		return
+	}
 	packetConn := sBufio.NewPacketConn(l.udpConn)
 	batchWriter := sBufio.NewPacketBatchWriter(packetConn)
 	packets := make([]*N.PacketBuffer, 0, udpOutputBatchSize)
@@ -247,6 +389,28 @@ func (l *Listener) loopUDPOut() {
 		packets = packets[:0]
 		buffers = buffers[:0]
 		destinations = destinations[:0]
+		if err != nil && !N.IsPacketTooBig(err) {
+			if l.shutdown.Load() && E.IsClosed(err) {
+				return
+			}
+			l.logger.Error("udp listener write back: ", err)
+		}
+	}
+}
+
+func (l *Listener) loopUDPOutMulti() {
+	for {
+		var packet *N.PacketBuffer
+		select {
+		case packet = <-l.packetOutbound:
+		case <-l.packetOutboundClosed:
+			l.releasePacketOutbound()
+			return
+		}
+		targetConn := l.UDPConnForDestination(packet.Destination.AddrPort())
+		_, err := targetConn.WriteToUDPAddrPort(packet.Buffer.Bytes(), packet.Destination.AddrPort())
+		packet.Buffer.Release()
+		N.PutPacketBuffer(packet)
 		if err != nil && !N.IsPacketTooBig(err) {
 			if l.shutdown.Load() && E.IsClosed(err) {
 				return

@@ -19,7 +19,7 @@ type _ResolvedServiceOptions struct {
 type ResolvedServiceOptions _ResolvedServiceOptions
 
 func (r ResolvedServiceOptions) MarshalJSONContext(ctx context.Context) ([]byte, error) {
-	if r.Listen != nil && netip.Addr(*r.Listen) == netip.AddrFrom4([4]byte{127, 0, 0, 53}) {
+	if len(r.Listen) == 1 && netip.Addr(r.Listen[0]) == netip.AddrFrom4([4]byte{127, 0, 0, 53}) {
 		r.Listen = nil
 	}
 	if r.ListenPort == 53 {
@@ -33,8 +33,8 @@ func (r *ResolvedServiceOptions) UnmarshalJSONContext(ctx context.Context, bytes
 	if err != nil {
 		return err
 	}
-	if r.Listen == nil {
-		r.Listen = (*badoption.Addr)(new(netip.AddrFrom4([4]byte{127, 0, 0, 53})))
+	if len(r.Listen) == 0 {
+		r.Listen = badoption.Listable[badoption.Addr]{badoption.Addr(netip.AddrFrom4([4]byte{127, 0, 0, 53}))}
 	}
 	if r.ListenPort == 0 {
 		r.ListenPort = 53

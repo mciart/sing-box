@@ -188,8 +188,9 @@ func (s *ServerEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 	} else {
 		var listenConfig net.ListenConfig
 		var egressEnabled bool
-		listenAddress := s.options.Listen.Build(netip.AddrFrom4([4]byte{127, 0, 0, 1}))
-		if listenAddress.IsUnspecified() && s.options.BindInterface == "" && s.options.RoutingMark == 0 && s.options.NetNs == "" {
+		listenAddresses := s.options.ListenAddresses(netip.AddrFrom4([4]byte{127, 0, 0, 1}))
+		listenAddress := listenAddresses[0]
+		if len(listenAddresses) == 1 && listenAddress.IsUnspecified() && s.options.BindInterface == "" && s.options.RoutingMark == 0 && s.options.NetNs == "" {
 			udpDialer, dialerErr := dialer.NewDefault(s.ctx, option.DialerOptions{
 				AbstractDialerOptions: option.AbstractDialerOptions{
 					ReuseAddr:          s.options.ReuseAddr,

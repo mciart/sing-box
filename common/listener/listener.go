@@ -42,7 +42,10 @@ type Listener struct {
 	tcpListener          net.Listener
 	systemProxy          settings.SystemProxy
 	udpConn              *net.UDPConn
+	udpConns             []*net.UDPConn
 	udpAddr              M.Socksaddr
+	udpPeerAccess        sync.RWMutex
+	udpPeerConn          map[netip.AddrPort]int
 	packetOutbound       chan *N.PacketBuffer
 	packetOutboundClosed chan struct{}
 	shutdown             atomic.Bool
@@ -99,7 +102,11 @@ func (l *Listener) Start() error {
 		}
 		l.packetOutboundClosed = make(chan struct{})
 		l.packetOutbound = make(chan *N.PacketBuffer, 64)
-		go l.loopUDPIn()
+		if len(l.udpConns) > 1 {
+			go l.loopUDPInMulti()
+		} else {
+			go l.loopUDPIn()
+		}
 		if !l.disablePacketOutput {
 			go l.loopUDPOut()
 		}
@@ -107,7 +114,7 @@ func (l *Listener) Start() error {
 	if l.setSystemProxy {
 		listenPort := M.SocksaddrFromNet(l.tcpListener.Addr()).Port
 		var listenAddrString string
-		listenAddr := l.listenOptions.Listen.Build(netip.IPv4Unspecified())
+		listenAddr := l.listenOptions.PrimaryListenAddress(netip.IPv4Unspecified())
 		if listenAddr.IsUnspecified() {
 			listenAddrString = "127.0.0.1"
 		} else {
@@ -142,6 +149,12 @@ func (l *Listener) Close() error {
 			err = l.systemProxy.Disable()
 		}
 		err = E.Errors(err, l.systemProxy.Close())
+	}
+	if len(l.udpConns) > 0 {
+		for _, conn := range l.udpConns {
+			err = E.Errors(err, common.Close(common.PtrOrNil(conn)))
+		}
+		return E.Errors(err, common.Close(l.tcpListener))
 	}
 	return E.Errors(err, common.Close(
 		l.tcpListener,
@@ -220,6 +233,20 @@ func (l *Listener) TCPListener() net.Listener {
 
 func (l *Listener) UDPConn() *net.UDPConn {
 	return l.udpConn
+}
+
+func (l *Listener) UDPConnForDestination(destination netip.AddrPort) *net.UDPConn {
+	if len(l.udpConns) <= 1 {
+		return l.udpConn
+	}
+	unmapped := netip.AddrPortFrom(destination.Addr().Unmap(), destination.Port())
+	l.udpPeerAccess.RLock()
+	index, loaded := l.udpPeerConn[unmapped]
+	l.udpPeerAccess.RUnlock()
+	if loaded && index >= 0 && index < len(l.udpConns) {
+		return l.udpConns[index]
+	}
+	return selectUDPConnByFamily(l.udpConns, unmapped.Addr())
 }
 
 func (l *Listener) ListenOptions() option.ListenOptions {

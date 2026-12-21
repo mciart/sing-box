@@ -24,17 +24,8 @@ func (l *Listener) ListenTCP() (net.Listener, error) {
 	if l.listenOptions.ProxyProtocol || l.listenOptions.ProxyProtocolAcceptNoHeader {
 		return nil, E.New("Proxy Protocol is deprecated and removed in sing-box 1.6.0")
 	}
-	var err error
-	bindAddr := M.SocksaddrFrom(l.listenOptions.Listen.Build(netip.AddrFrom4([4]byte{127, 0, 0, 1})), l.listenOptions.ListenPort)
-	var (
-		listenConfig    net.ListenConfig
-		followInterface func(conn syscall.Conn)
-	)
-	if l.listenOptions.BindInterface != "" {
-		var bindFunc control.Func
-		bindFunc, followInterface = l.followBindInterface()
-		listenConfig.Control = control.Append(listenConfig.Control, bindFunc)
-	}
+	addresses := l.listenOptions.ListenAddresses(netip.AddrFrom4([4]byte{127, 0, 0, 1}))
+	var listenConfig net.ListenConfig
 	if l.listenOptions.RoutingMark != 0 {
 		listenConfig.Control = control.Append(listenConfig.Control, control.RoutingMark(uint32(l.listenOptions.RoutingMark)))
 	}
@@ -69,6 +60,43 @@ func (l *Listener) ListenTCP() (net.Listener, error) {
 			})
 		})
 	}
+	if len(addresses) == 1 {
+		bindAddr := M.SocksaddrFrom(addresses[0], l.listenOptions.ListenPort)
+		tcpListener, err := l.listenTCPSingle(bindAddr, listenConfig)
+		if err != nil {
+			return nil, err
+		}
+		l.tcpListener = tcpListener
+		return tcpListener, nil
+	}
+	listeners := make([]net.Listener, 0, len(addresses))
+	listenPort := l.listenOptions.ListenPort
+	for _, addr := range addresses {
+		bindAddr := M.SocksaddrFrom(addr, listenPort)
+		tcpListener, err := l.listenTCPSingle(bindAddr, listenConfig)
+		if err != nil {
+			for _, existing := range listeners {
+				_ = existing.Close()
+			}
+			return nil, err
+		}
+		if listenPort == 0 {
+			listenPort = M.SocksaddrFromNet(tcpListener.Addr()).Port
+		}
+		listeners = append(listeners, tcpListener)
+	}
+	multiListener := newMultiTCPListener(listeners)
+	l.tcpListener = multiListener
+	return multiListener, nil
+}
+
+func (l *Listener) listenTCPSingle(bindAddr M.Socksaddr, listenConfig net.ListenConfig) (net.Listener, error) {
+	var followInterface func(conn syscall.Conn)
+	if l.listenOptions.BindInterface != "" {
+		var bindFunc control.Func
+		bindFunc, followInterface = l.followBindInterface()
+		listenConfig.Control = control.Append(listenConfig.Control, bindFunc)
+	}
 	tcpListener, err := ListenNetworkNamespace[net.Listener](l.ctx, l.listenOptions.NetNs, func() (net.Listener, error) {
 		if l.listenOptions.TCPFastOpen {
 			var tfoConfig tfo.ListenConfig
@@ -85,8 +113,7 @@ func (l *Listener) ListenTCP() (net.Listener, error) {
 		followInterface(tcpListener.(syscall.Conn))
 	}
 	l.logger.Info("tcp server started at ", tcpListener.Addr())
-	l.tcpListener = tcpListener
-	return tcpListener, err
+	return tcpListener, nil
 }
 
 func (l *Listener) loopTCPIn() {
