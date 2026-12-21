@@ -10,7 +10,7 @@ https://sing-box.sagernet.org
 
 ## 与原版 sing-box 的差异
 
-这一支基于 v1.14.10。运行时和原版不同的地方有协议嗅探、urltest 选择、ACME 申请时临时放行 HTTP-01 端口、resolved 服务多开与指定 DNS 出口、DNS 策略（`ipv4_only`/`ipv6_only`/`prefer_ipv4`/`prefer_ipv6`）全记录过滤，以及发布时用的编译流程。
+这一支基于 v1.15.0-beta.4。运行时和原版不同的地方有协议嗅探、urltest 选择、ACME 申请时临时放行 HTTP-01 端口、resolved 服务多开与指定 DNS 出口、DNS 策略（`ipv4_only`/`ipv6_only`/`prefer_ipv4`/`prefer_ipv6`）全记录过滤，以及发布时用的编译流程。
 
 ### 协议嗅探
 
@@ -151,6 +151,7 @@ DNS 策略不仅作用于 sing-box 自身拨号，也完整作用于对外/代�
 - `v1.14.7-mciart-6`：增强 DNS `ipv4_only` / `ipv6_only` 策略过滤，覆盖 `HTTPS`/`SVCB` hint 与 `mandatory`、`Answer`/`Ns`/`Extra` 附加地址记录、DNSSEC `RRSIG`/`AD` 清理与缓存策略隔离。
 - `v1.14.9-mciart-7`：同步上游 `v1.14.9`，并为 `prefer_ipv4` / `prefer_ipv6` 补齐代理/下游 DNS 全记录优先过滤（含单栈自动回退）。
 - `v1.14.10-mciart-7`：同步上游 `v1.14.10`。
+- `v1.15.0-beta.4-mciart-7`（Pre-release）：同步上游 `v1.15.0-beta.4`（含 SSTP 等 1.15 新特性）。
 
 打上 `v*` 标签后，`.github/workflows/release.yml` 交叉编译 sing-box 本体并发布到 GitHub Releases。编译标签使用 `release/DEFAULT_BUILD_TAGS_OTHERS`，关闭 CGO，不包含 naive outbound。程序里的版本号取自标签名。
 
