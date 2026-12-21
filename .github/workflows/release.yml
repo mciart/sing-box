@@ -103,7 +103,7 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s\n' \
-            'sing-box 1.15.0-beta.4 with game sniffers, enhanced urltest selection, temporary ACME firewall opening, multi-instance resolved service, and full DNS strategy filtering.' \
+            'sing-box 1.15.0-beta.4 with game sniffers, enhanced urltest selection, temporary ACME firewall opening, multi-instance resolved service, full DNS strategy filtering, and multi-IP listen support.' \
             '' \
             '`minecraft` recognizes a Minecraft Java handshake on any port and records the server address.' \
             '`terraria` recognizes a Terraria connect request on any port. The sniffed client is the version string, such as Terraria279.' \
@@ -115,6 +115,8 @@ jobs:
             '`resolved` supports `disable_dbus` for multiple instances and optional `dns_server` (checking `/etc/hosts` first before querying the designated DNS transport).' \
             '' \
             'DNS `ipv4_only` / `ipv6_only` / `prefer_ipv4` / `prefer_ipv6` strategies filter `A`/`AAAA` records across Answer/Ns/Extra sections, strip non-preferred `ipv4hint`/`ipv6hint` (and clean `mandatory`) in `HTTPS`/`SVCB` records (with single-stack fallback for `prefer_*`), clear `AD` and invalidated `RRSIG`s when modified, and keep cached responses unfiltered across strategies.' \
+            '' \
+            '`listen` accepts either a single IP string or an array of IP addresses across all TCP/UDP inbounds, endpoints (including `sstp-server`), and services, routing UDP replies back through the matching bound socket.' \
             '' \
             'These binaries use `release/DEFAULT_BUILD_TAGS_OTHERS` with CGO disabled. That includes `with_quic`, `with_utls`, `with_wireguard`, `with_acme`, `with_ikev2`, and `with_sstp`. The naive outbound is not included.' \
             > notes.md
