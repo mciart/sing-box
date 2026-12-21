@@ -10,7 +10,7 @@ https://sing-box.sagernet.org
 
 ## 与原版 sing-box 的差异
 
-这一支基于 v1.14.10。运行时和原版不同的地方有协议嗅探、urltest 选择、ACME 申请时临时放行 HTTP-01 端口、resolved 服务多开与指定 DNS 出口、DNS 策略（`ipv4_only`/`ipv6_only`/`prefer_ipv4`/`prefer_ipv6`）全记录过滤，以及发布时用的编译流程。
+这一支基于 v1.14.10。运行时和原版不同的地方有协议嗅探、urltest 选择、ACME 申请时临时放行 HTTP-01 端口、resolved 服务多开与指定 DNS 出口、DNS 策略（`ipv4_only`/`ipv6_only`/`prefer_ipv4`/`prefer_ipv6`）全记录过滤、通用多 IP 监听（`listen` 支持 IP 数组），以及发布时用的编译流程。
 
 ### 协议嗅探
 
@@ -138,6 +138,19 @@ DNS 策略不仅作用于 sing-box 自身拨号，也完整作用于对外/代�
 - **DNSSEC 规范处理**：仅在响应内容实际被改写或剔除时，将 `AD` 标志置为 `false` 并移除对应记录类型的 `RRSIG`；未改动的响应保持原样。
 - **缓存隔离**：DNS 缓存中保存未过滤的原始响应，每次命中缓存返回前再按当前查询策略过滤，避免不同规则间互相污染缓存。
 
+### 多 IP 监听
+
+所有使用通用监听配置（`ListenOptions`）的 inbound、endpoint 与 service（包括 `trojan`、`vless`、`vmess`、`http`、`socks`、`mixed`、`shadowsocks`、`hysteria2`、`openvpn`、`resolved` 等），`listen` 字段同时兼容单个 IP 字符串与 IP 数组：
+
+```json
+{
+  "listen": ["192.0.2.1", "2001:db8::1"],
+  "listen_port": 443
+}
+```
+
+TCP 监听会将多个地址上的 listener 聚合为统一的 `net.Listener`；UDP 监听会按客户端来源记录对应的监听 socket，确保回包源 IP 与客户端连接的目标 IP 一致。省略 `listen` 或只写单个 IP 时行为与原版完全一致。
+
 ### 发布
 
 版本号使用 `v<上游版本>-mciart-N`。`N` 从 0 开始，每发布一次加 1。当前开发分支为 `v1.14.10-mciart`（保留历史分支 `v1.14.4-mciart`、`v1.14.7-mciart`、`v1.14.9-mciart`）。
@@ -151,6 +164,7 @@ DNS 策略不仅作用于 sing-box 自身拨号，也完整作用于对外/代�
 - `v1.14.7-mciart-6`：增强 DNS `ipv4_only` / `ipv6_only` 策略过滤，覆盖 `HTTPS`/`SVCB` hint 与 `mandatory`、`Answer`/`Ns`/`Extra` 附加地址记录、DNSSEC `RRSIG`/`AD` 清理与缓存策略隔离。
 - `v1.14.9-mciart-7`：同步上游 `v1.14.9`，并为 `prefer_ipv4` / `prefer_ipv6` 补齐代理/下游 DNS 全记录优先过滤（含单栈自动回退）。
 - `v1.14.10-mciart-7`：同步上游 `v1.14.10`。
+- `v1.14.10-mciart-8`：通用 `listen` 字段支持填写多个 IP（字符串或数组），TCP/UDP 全协议兼容。
 
 打上 `v*` 标签后，`.github/workflows/release.yml` 交叉编译 sing-box 本体并发布到 GitHub Releases。编译标签使用 `release/DEFAULT_BUILD_TAGS_OTHERS`，关闭 CGO，不包含 naive outbound。程序里的版本号取自标签名。
 
