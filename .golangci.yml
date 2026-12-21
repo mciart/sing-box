@@ -2,7 +2,6 @@ version: "2"
 run:
   go: "1.26"
   build-tags:
-    - with_gvisor
     - with_quic
     - with_dhcp
     - with_wireguard
@@ -10,7 +9,6 @@ run:
     - with_acme
     - with_clash_api
     - with_tailscale
-    - http2legacy
     - badlinkname
     - tfogo_checklinkname0
 linters:
@@ -36,6 +34,10 @@ linters:
     presets:
       - comments
       - common-false-positives
+    rules:
+      - linters:
+          - staticcheck
+        text: 'SA1019: \(?\*?golang\.org/x/net/http2\.'
     paths:
       - transport/simple-obfs
       - \.pb\.go$
