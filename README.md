@@ -10,7 +10,7 @@ https://sing-box.sagernet.org
 
 ## 与原版 sing-box 的差异
 
-这一支基于 v1.14.9。运行时和原版不同的地方有协议嗅探、urltest 选择、ACME 申请时临时放行 HTTP-01 端口、resolved 服务多开与指定 DNS 出口、DNS 策略（`ipv4_only`/`ipv6_only`/`prefer_ipv4`/`prefer_ipv6`）全记录过滤，以及发布时用的编译流程。
+这一支基于 v1.14.10。运行时和原版不同的地方有协议嗅探、urltest 选择、ACME 申请时临时放行 HTTP-01 端口、resolved 服务多开与指定 DNS 出口、DNS 策略（`ipv4_only`/`ipv6_only`/`prefer_ipv4`/`prefer_ipv6`）全记录过滤，以及发布时用的编译流程。
 
 ### 协议嗅探
 
@@ -140,7 +140,7 @@ DNS 策略不仅作用于 sing-box 自身拨号，也完整作用于对外/代�
 
 ### 发布
 
-版本号使用 `v<上游版本>-mciart-N`。`N` 从 0 开始，每发布一次加 1。当前开发分支为 `v1.14.9-mciart`（保留历史分支 `v1.14.4-mciart`、`v1.14.7-mciart`）。
+版本号使用 `v<上游版本>-mciart-N`。`N` 从 0 开始，每发布一次加 1。当前开发分支为 `v1.14.10-mciart`（保留历史分支 `v1.14.4-mciart`、`v1.14.7-mciart`、`v1.14.9-mciart`）。
 
 - `v1.14.4-mciart-0`：Minecraft 与泰拉瑞亚探测。
 - `v1.14.4-mciart-1`：在上一版上加入 TCP、UDP、ICMP 共用一次选择的 urltest。
@@ -150,6 +150,7 @@ DNS 策略不仅作用于 sing-box 自身拨号，也完整作用于对外/代�
 - `v1.14.7-mciart-5`：同步上游 `v1.14.7`，并为 `urltest` 加入统一滑窗与丢包/抖动综合打分、恢复防抖以及被动失败触发主动快探。
 - `v1.14.7-mciart-6`：增强 DNS `ipv4_only` / `ipv6_only` 策略过滤，覆盖 `HTTPS`/`SVCB` hint 与 `mandatory`、`Answer`/`Ns`/`Extra` 附加地址记录、DNSSEC `RRSIG`/`AD` 清理与缓存策略隔离。
 - `v1.14.9-mciart-7`：同步上游 `v1.14.9`，并为 `prefer_ipv4` / `prefer_ipv6` 补齐代理/下游 DNS 全记录优先过滤（含单栈自动回退）。
+- `v1.14.10-mciart-7`：同步上游 `v1.14.10`。
 
 打上 `v*` 标签后，`.github/workflows/release.yml` 交叉编译 sing-box 本体并发布到 GitHub Releases。编译标签使用 `release/DEFAULT_BUILD_TAGS_OTHERS`，关闭 CGO，不包含 naive outbound。程序里的版本号取自标签名。
 

@@ -103,7 +103,7 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s\n' \
-            'sing-box 1.14.9 with game sniffers, enhanced urltest selection, temporary ACME firewall opening, multi-instance resolved service, and full DNS strategy filtering.' \
+            'sing-box 1.14.10 with game sniffers, enhanced urltest selection, temporary ACME firewall opening, multi-instance resolved service, and full DNS strategy filtering.' \
             '' \
             '`minecraft` recognizes a Minecraft Java handshake on any port and records the server address.' \
             '`terraria` recognizes a Terraria connect request on any port. The sniffed client is the version string, such as Terraria279.' \
