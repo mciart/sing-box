@@ -10,7 +10,7 @@ https://sing-box.sagernet.org
 
 ## 与原版 sing-box 的差异
 
-这一支基于 v1.14.11。运行时和原版不同的地方有协议嗅探、urltest 选择、ACME 申请时临时放行 HTTP-01 端口、resolved 服务多开与指定 DNS 出口、DNS 策略（`ipv4_only`/`ipv6_only`/`prefer_ipv4`/`prefer_ipv6`）全记录过滤、通用多 IP 监听（`listen` 支持 IP 数组），以及发布时用的编译流程。
+这一支基于 v1.15.0-beta.5。运行时和原版不同的地方有协议嗅探、urltest 选择、ACME 申请时临时放行 HTTP-01 端口、resolved 服务多开与指定 DNS 出口、DNS 策略（`ipv4_only`/`ipv6_only`/`prefer_ipv4`/`prefer_ipv6`）全记录过滤、通用多 IP 监听（`listen` 支持 IP 数组），以及发布时用的编译流程。
 
 ### 协议嗅探
 
@@ -166,6 +166,7 @@ TCP 监听会将多个地址上的 listener 聚合为统一的 `net.Listener`；
 - `v1.14.10-mciart-7`：同步上游 `v1.14.10`。
 - `v1.14.10-mciart-8`：通用 `listen` 字段支持填写多个 IP（字符串或数组），TCP/UDP 全协议兼容。
 - `v1.14.11-mciart-8`：同步上游 `v1.14.11`。
+- `v1.15.0-beta.5-mciart-8`（Pre-release）：同步上游 `v1.15.0-beta.5`（含 SSTP、新 Go TUN 协议栈及通用多 IP 监听）。
 
 打上 `v*` 标签后，`.github/workflows/release.yml` 交叉编译 sing-box 本体并发布到 GitHub Releases。编译标签使用 `release/DEFAULT_BUILD_TAGS_OTHERS`，关闭 CGO，不包含 naive outbound。程序里的版本号取自标签名。
 
