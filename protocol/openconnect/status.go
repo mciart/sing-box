@@ -2,82 +2,73 @@ package openconnect
 
 import (
 	"context"
+	"errors"
 	"net/http"
-	"slices"
 
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-openconnect"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/service"
 )
 
-var _ adapter.OpenConnectEndpoint = (*Endpoint)(nil)
+var _ adapter.VPNAuthResponder = (*Endpoint)(nil)
 
-func (e *Endpoint) OpenConnectStatus() adapter.OpenConnectStatus {
-	var status adapter.OpenConnectStatus
-	clientState := e.state.Load()
+func (e *Endpoint) VPNStatus() adapter.VPNStatus {
+	clientStatus := e.client.Status()
+	status := adapter.VPNStatus{
+		ProtocolName: C.VPNOpenConnect,
+		Suspended:    clientStatus.Suspended,
+	}
+	if clientStatus.TerminalError != nil && !errors.Is(clientStatus.TerminalError, openconnect.ErrClientClosed) {
+		status.Error = clientStatus.TerminalError.Error()
+	}
+	if clientStatus.LastError != nil {
+		status.LastError = clientStatus.LastError.Error()
+	}
 	authChallenge := e.client.PendingAuthChallenge()
-	e.statusAccess.Lock()
-	status.Error = e.terminalError
-	e.statusAccess.Unlock()
 	if authChallenge != nil {
-		challenge := &adapter.OpenConnectAuthChallenge{
+		challenge := &adapter.VPNAuthChallenge{
 			ID:      authChallenge.ID,
 			Banner:  authChallenge.Banner,
 			Message: authChallenge.Message,
 			Error:   authChallenge.Error,
 		}
 		if authChallenge.Form != nil {
-			challenge.Form = &adapter.OpenConnectAuthForm{
-				Fields: common.Map(authChallenge.Form.Fields, func(field openconnect.AuthFormField) adapter.OpenConnectAuthFormField {
-					return adapter.OpenConnectAuthFormField{
+			challenge.Form = &adapter.VPNAuthForm{
+				Fields: common.Map(authChallenge.Form.Fields, func(field openconnect.AuthFormField) adapter.VPNAuthFormField {
+					return adapter.VPNAuthFormField{
 						SubmissionKey: field.SubmissionKey,
 						Name:          field.Name,
 						Label:         field.Label,
 						Kind:          field.Kind,
 						Value:         field.Value,
-						Options: common.Map(field.Options, func(choice openconnect.AuthFormChoice) adapter.OpenConnectAuthFormChoice {
-							return adapter.OpenConnectAuthFormChoice{
-								Value: choice.Value,
-								Label: choice.Label,
-							}
+						Options: common.Map(field.Options, func(choice openconnect.AuthFormChoice) adapter.VPNAuthFormChoice {
+							return adapter.VPNAuthFormChoice(choice)
 						}),
 					}
 				}),
 			}
 		}
-		if authChallenge.Browser != nil {
+		if browser := authChallenge.Browser; browser != nil {
 			var cacheID string
 			cacheFile := service.FromContext[adapter.CacheFile](e.loopContext)
 			if cacheFile != nil {
 				cacheID = cacheFile.CacheID()
 			}
-			challenge.Browser = &adapter.OpenConnectBrowserRequest{
-				URL:                 authChallenge.Browser.URL,
-				FinalURL:            authChallenge.Browser.FinalURL,
-				CookieNames:         slices.Clone(authChallenge.Browser.CookieNames),
-				EarlyCookieNames:    slices.Clone(authChallenge.Browser.EarlyCookieNames),
-				HeaderNames:         slices.Clone(authChallenge.Browser.HeaderNames),
-				CallbackURLPrefixes: slices.Clone(authChallenge.Browser.CallbackURLPrefixes),
-				CacheID:             cacheID,
+			challenge.Browser = &adapter.VPNBrowserRequest{
+				URL:      browser.URL,
+				CacheID:  cacheID,
+				Callback: (*adapter.VPNBrowserCallback)(browser.Callback),
+				Cookies:  (*adapter.VPNBrowserCookies)(browser.Cookies),
+				Headers:  (*adapter.VPNBrowserHeaders)(browser.Headers),
 			}
 		}
 		status.AuthChallenge = challenge
 	}
-	switch {
-	case status.AuthChallenge != nil:
-		status.State = adapter.OpenConnectStateAuthPending
-	case status.Error != "":
-		status.State = adapter.OpenConnectStateError
-	case clientState.started && clientState.tunnelConfigured && e.client.Ready():
-		status.State = adapter.OpenConnectStateConnected
-		tunnelInfo := clientState.tunnelInfo
-		tunnelInfo.IPv4 = slices.Clone(tunnelInfo.IPv4)
-		tunnelInfo.IPv6 = slices.Clone(tunnelInfo.IPv6)
-		tunnelInfo.DNS = slices.Clone(tunnelInfo.DNS)
-		status.TunnelInfo = &tunnelInfo
-	default:
-		status.State = adapter.OpenConnectStateConnecting
+	state := e.state.Load()
+	if state.started && state.tunnelConfigured && clientStatus.Ready {
+		status.TunnelInfo = &state.tunnelInfo
 	}
 	return status
 }
@@ -88,7 +79,7 @@ func (e *Endpoint) StatusUpdated() <-chan struct{} {
 	return e.statusUpdated
 }
 
-func (e *Endpoint) CompleteAuthChallenge(challengeID string, response adapter.OpenConnectAuthResponse) error {
+func (e *Endpoint) CompleteAuthChallenge(challengeID string, response adapter.VPNAuthResponse) error {
 	var authResponse openconnect.AuthResponse
 	if response.Form != nil {
 		authResponse.Form = &openconnect.AuthFormResponse{Values: response.Form.Values}
@@ -96,8 +87,8 @@ func (e *Endpoint) CompleteAuthChallenge(challengeID string, response adapter.Op
 	if response.Browser != nil {
 		browserResult := &openconnect.BrowserResult{
 			FinalURL: response.Browser.FinalURL,
-			Cookies: common.Map(response.Browser.Cookies, func(cookie adapter.OpenConnectBrowserCookie) openconnect.BrowserCookie {
-				return openconnect.BrowserCookie{Name: cookie.Name, Value: cookie.Value}
+			Cookies: common.Map(response.Browser.Cookies, func(cookie adapter.VPNBrowserCookie) openconnect.BrowserCookie {
+				return openconnect.BrowserCookie(cookie)
 			}),
 			Header: make(http.Header),
 		}
@@ -108,34 +99,31 @@ func (e *Endpoint) CompleteAuthChallenge(challengeID string, response adapter.Op
 		}
 		authResponse.Browser = browserResult
 	}
-	return e.client.CompleteAuthChallenge(challengeID, authResponse)
+	return authChallengeError(e.client.CompleteAuthChallenge(challengeID, authResponse))
 }
 
 func (e *Endpoint) CancelAuthChallenge(challengeID string) error {
-	return e.client.CancelAuthChallenge(challengeID)
+	return authChallengeError(e.client.CancelAuthChallenge(challengeID))
+}
+
+func authChallengeError(err error) error {
+	if errors.Is(err, openconnect.ErrNoPendingAuthChallenge) {
+		return adapter.ErrNoPendingVPNAuthChallenge
+	}
+	return err
 }
 
 func (e *Endpoint) notifyStatusUpdated() {
 	e.statusAccess.Lock()
-	e.notifyStatusUpdatedLocked()
-	e.statusAccess.Unlock()
-}
-
-func (e *Endpoint) notifyStatusUpdatedLocked() {
+	defer e.statusAccess.Unlock()
 	close(e.statusUpdated)
 	e.statusUpdated = make(chan struct{})
 }
 
-func (e *Endpoint) setTerminalError(err error) {
-	e.statusAccess.Lock()
-	e.terminalError = err.Error()
-	e.notifyStatusUpdatedLocked()
-	e.statusAccess.Unlock()
-}
-
-func (e *Endpoint) watchAuthForms(ctx context.Context) {
+func (e *Endpoint) watchClient(ctx context.Context) {
 	var loggedAuthChallengeID string
 	for {
+		clientUpdated := e.client.StatusUpdated()
 		authChallengeUpdated := e.client.AuthChallengeUpdated()
 		authChallenge := e.client.PendingAuthChallenge()
 		if authChallenge != nil && authChallenge.ID != loggedAuthChallengeID {
@@ -150,6 +138,7 @@ func (e *Endpoint) watchAuthForms(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-clientUpdated:
 		case <-authChallengeUpdated:
 		}
 	}

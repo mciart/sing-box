@@ -12,20 +12,30 @@ MAIN_PARAMS = $(PARAMS) -tags "$(TAGS)"
 MAIN = ./cmd/sing-box
 PREFIX ?= $(shell go env GOPATH)
 
-.PHONY: test release docs build schema
+GOOS ?= $(shell go env GOOS)
+GOARCH ?= $(shell go env GOARCH)
+ifeq ($(GOOS),windows)
+EXE = .exe
+STAGE_WINTUN = CGO_ENABLED=0 GOOS=$(GOHOSTOS) GOARCH=$(GOHOSTARCH) go run ./cmd/internal/stage_wintun $(GOARCH) "$(1)"
+endif
+
+.PHONY: test release build schema lib_android lib_apple lib_windows
 
 build:
 	export GOTOOLCHAIN=local && \
 	go build $(MAIN_PARAMS) $(MAIN)
+	$(call STAGE_WINTUN,.)
 
 race:
 	export GOTOOLCHAIN=local && \
 	go build -race $(MAIN_PARAMS) $(MAIN)
+	$(call STAGE_WINTUN,.)
 
 ci_build:
 	export GOTOOLCHAIN=local && \
 	go build $(PARAMS) $(MAIN) && \
 	go build $(MAIN_PARAMS) $(MAIN)
+	$(call STAGE_WINTUN,.)
 
 generate_completions:
 	go run -v -ldflags "$(LDFLAGS_SHARED)" --tags "$(TAGS),generate_completions" $(MAIN)
@@ -34,13 +44,11 @@ schema:
 	go run -ldflags "$(LDFLAGS_SHARED)" --tags "$(TAGS)" $(MAIN) schema -o docs/schema.json
 
 install:
-	go build -o $(PREFIX)/bin/$(NAME) $(MAIN_PARAMS) $(MAIN)
+	go build -o "$(PREFIX)/bin/$(NAME)$(EXE)" $(MAIN_PARAMS) $(MAIN)
+	$(call STAGE_WINTUN,$(PREFIX)/bin)
 
 fmt:
 	@golangci-lint fmt
-
-fmt_docs:
-	go run ./cmd/internal/format_docs
 
 lint:
 	GOOS=linux golangci-lint run ./...
@@ -84,6 +92,9 @@ update_android_version:
 
 update_desktop_version:
 	go run ./cmd/internal/update_desktop_version
+
+update_windows_version:
+	go run ./cmd/internal/update_windows_version
 
 build_android:
 	cd ../sing-box-for-android && ./gradlew :app:clean :app:assembleOtherRelease :app:assembleOtherLegacyRelease && ./gradlew --stop
@@ -234,9 +245,6 @@ submit_app_store:
 
 release_app_store: release_ios release_tvos submit_app_store
 
-publish_app_store:
-	go run -v ./cmd/internal/app_store_connect publish_app_store $(filter-out $@,$(MAKECMDGOALS))
-
 test:
 	@go test -v ./... && \
 	cd test && \
@@ -249,25 +257,21 @@ test_stdio:
 	go mod tidy && \
 	go test -v -tags "$(TAGS_TEST),force_stdio" .
 
+BUILD_LIBBOX = go tool sing-ffi build experimental/libbox/ffi.json \
+	--set "VERSION=$(VERSION)" --set "OUT=$(abspath $(OUT))" $(if $(TARGET),--target $(TARGET)) $(FFI_FLAGS)
+
+lib_android lib_apple lib_windows: VERSION = $(shell go run ./cmd/internal/read_tag)
+lib_android: OUT ?= $(if $(wildcard ../sing-box-for-android),../sing-box-for-android/app/libs,build/ffi)
 lib_android:
-	go run ./cmd/internal/build_libbox -target android
+	$(BUILD_LIBBOX) --platform android
 
+lib_apple: OUT ?= $(if $(wildcard ../sing-box-for-apple),../sing-box-for-apple/Frameworks,build/ffi)
 lib_apple:
-	go run ./cmd/internal/build_libbox -target apple
+	$(BUILD_LIBBOX) --platform apple
 
-lib_install:
-	go install -v github.com/sagernet/gomobile/cmd/gomobile@v0.1.13
-	go install -v github.com/sagernet/gomobile/cmd/gobind@v0.1.13
-
-docs:
-	venv/bin/mkdocs serve
-
-publish_docs:
-	venv/bin/mkdocs gh-deploy -m "Update" --force --ignore-version --no-history
-
-docs_install:
-	python3 -m venv venv
-	source ./venv/bin/activate && pip install --force-reinstall mkdocs-material=="9.7.2" mkdocs-static-i18n=="1.2.*"
+lib_windows: OUT ?= build/ffi
+lib_windows:
+	$(BUILD_LIBBOX) --platform windows
 
 clean:
 	rm -rf bin dist sing-box

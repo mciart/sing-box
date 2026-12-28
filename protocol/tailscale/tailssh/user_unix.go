@@ -1,4 +1,4 @@
-//go:build with_gvisor && !windows && !android
+//go:build with_tailscale && !windows && !android
 
 package tailssh
 
@@ -8,7 +8,7 @@ import (
 	"strconv"
 
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/tailscale/util/osuser"
+	"github.com/sagernet/sing-box/common/osuser"
 )
 
 func resolveLocalUserNative(_ context.Context, username string) (*adapter.PlatformUser, error) {

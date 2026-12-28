@@ -1,4 +1,4 @@
-//go:build with_gvisor
+//go:build with_tailscale
 
 package tailssh
 
@@ -33,5 +33,6 @@ type shellSession interface {
 	CloseWrite() error
 	Resize(rows, cols, widthPixels, heightPixels uint16) error
 	Signal(sig int) error
+	Kill() error
 	Wait() (exitStatus uint32, err error)
 }

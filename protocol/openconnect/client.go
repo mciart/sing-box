@@ -19,6 +19,8 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/service/oomkiller"
+	"github.com/sagernet/sing-box/transport/device"
 	openconnecttransport "github.com/sagernet/sing-box/transport/openconnect"
 	"github.com/sagernet/sing-openconnect"
 	"github.com/sagernet/sing-tun"
@@ -37,6 +39,7 @@ var (
 	_ adapter.OutboundWithPreferredRoutes = (*Endpoint)(nil)
 	_ adapter.FlowOutbound                = (*Endpoint)(nil)
 	_ adapter.InterfaceUpdateListener     = (*Endpoint)(nil)
+	_ adapter.OnDemandEndpoint            = (*Endpoint)(nil)
 	_ dialer.PacketDialerWithDestination  = (*Endpoint)(nil)
 	_ tun.Port                            = (*Endpoint)(nil)
 )
@@ -50,7 +53,9 @@ type Endpoint struct {
 	detour             string
 	clientOptions      openconnect.ClientOptions
 	client             *openconnect.Client
-	device             openconnecttransport.Device
+	deviceOptions      *device.Options
+	device             device.Device
+	onDemand           bool
 	server             string
 	flavor             string
 	stateAccess        sync.Mutex
@@ -60,7 +65,6 @@ type Endpoint struct {
 	deviceStarted      bool
 	statusAccess       sync.Mutex
 	statusUpdated      chan struct{}
-	terminalError      string
 	hotpCounter        atomic.Uint64
 }
 
@@ -71,7 +75,7 @@ type clientState struct {
 	routeSet         *netipx.IPSet
 	preferredDomains map[string]bool
 	configuration    openconnecttransport.Configuration
-	tunnelInfo       adapter.OpenConnectTunnelInfo
+	tunnelInfo       adapter.VPNTunnelInfo
 }
 
 func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.OpenConnectEndpointOptions) (adapter.Endpoint, error) {
@@ -109,12 +113,15 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 			Adapter: endpoint.NewAdapterWithDialerOptions(C.TypeOpenConnect, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, options.DialerOptions),
 			router:  router,
 			logger:  logger,
+			system:  options.System,
+			network: service.FromContext[adapter.NetworkManager](ctx),
 		},
 		loopContext:     loopContext,
 		cancelLoop:      cancelLoop,
 		dnsRouter:       service.FromContext[adapter.DNSRouter](ctx),
 		outboundManager: service.FromContext[adapter.OutboundManager](ctx),
-		detour:          options.Detour,
+		detour:          options.Detour.Tag,
+		onDemand:        options.OnDemand,
 		statusUpdated:   make(chan struct{}),
 	}
 	openConnectEndpoint.state.Store(new(clientState))
@@ -122,9 +129,6 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	defer func() {
 		if success {
 			return
-		}
-		if openConnectEndpoint.device != nil {
-			_ = openConnectEndpoint.device.Close()
 		}
 		cancelLoop()
 	}()
@@ -162,28 +166,26 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		udpTimeout = time.Duration(options.UDPTimeout)
 	}
 	networkManager := service.FromContext[adapter.NetworkManager](ctx)
-	device, err := openconnecttransport.NewDevice(openconnecttransport.DeviceOptions{
-		Context:         ctx,
-		Logger:          logger,
-		System:          options.System,
-		Handler:         openConnectEndpoint,
-		UDPTimeout:      udpTimeout,
-		ICMPTimeout:     C.ICMPTimeout,
-		UDPMapping:      tun.NATMapping(options.UDPMapping),
-		UDPFiltering:    tun.NATFiltering(options.UDPFiltering),
-		UDPNATMax:       options.UDPNATMax,
-		InterfaceFinder: networkManager.InterfaceFinder(),
-		Name:            options.Name,
-		MTU:             openconnecttransport.DefaultMTU,
-		Configuration: openconnecttransport.Configuration{
+	openConnectEndpoint.deviceOptions = &device.Options{
+		Context:             ctx,
+		Logger:              logger,
+		System:              options.System,
+		Handler:             openConnectEndpoint,
+		UDPTimeout:          udpTimeout,
+		ICMPTimeout:         C.ICMPTimeout,
+		UDPMapping:          tun.NATMapping(options.UDPMapping),
+		UDPFiltering:        tun.NATFiltering(options.UDPFiltering),
+		UDPNATMax:           options.UDPNATMax,
+		InterfaceFinder:     networkManager.InterfaceFinder(),
+		Name:                options.Name,
+		NamePrefix:          "oc",
+		MTU:                 openconnecttransport.DefaultMTU,
+		PacketFrontHeadroom: openconnect.PacketHeadroom,
+		PacketRearHeadroom:  openconnect.PacketRearHeadroom,
+		Configuration: device.Configuration{
 			MTU: openconnecttransport.DefaultMTU,
 		},
-	})
-	if err != nil {
-		return nil, err
 	}
-	openConnectEndpoint.device = device
-	device.SetPacketWriter(openConnectEndpoint.writePacketBuffers)
 	clientOptions, err := openConnectEndpoint.buildClientOptions(options, outboundDialer)
 	if err != nil {
 		return nil, err
@@ -342,7 +344,7 @@ func (e *Endpoint) buildClientOptions(options option.OpenConnectEndpointOptions,
 		},
 		FormEntries:           formEntries,
 		Dialer:                outboundDialer,
-		ProxiedDialer:         options.Detour != "",
+		ProxiedDialer:         options.Detour.Tag != "",
 		Logger:                e.logger,
 		OnTunnelConfiguration: e.handleTunnelConfiguration,
 	}, nil
@@ -360,9 +362,9 @@ func (e *Endpoint) handleTunnelConfiguration(event openconnect.TunnelConfigurati
 	if err != nil {
 		return E.Cause(err, "build route set")
 	}
-	err = e.device.UpdateConfiguration(openconnecttransport.Configuration{
-		MTU:       configuration.MTU,
-		Addresses: configuration.Addresses,
+	err = e.device.UpdateConfiguration(device.Configuration{
+		MTU:     configuration.MTU,
+		Address: configuration.Addresses,
 	})
 	if err != nil {
 		return E.Cause(err, "update device configuration")
@@ -375,14 +377,11 @@ func (e *Endpoint) handleTunnelConfiguration(event openconnect.TunnelConfigurati
 		e.deviceStarted = true
 	}
 	preferredDomains := buildPreferredDomains(configuration)
-	var ipv4Addresses []netip.Prefix
-	var ipv6Addresses []netip.Prefix
-	for _, address := range configuration.Addresses {
-		if address.Addr().Is4() {
-			ipv4Addresses = append(ipv4Addresses, address)
-		} else if address.Addr().Is6() {
-			ipv6Addresses = append(ipv6Addresses, address)
-		}
+	e.dnsTransportAccess.Lock()
+	dnsTransport := e.dnsTransport
+	e.dnsTransportAccess.Unlock()
+	if dnsTransport != nil {
+		dnsTransport.updateConfiguration(configuration)
 	}
 	e.updateState(func(state *clientState) {
 		connectedSince := state.tunnelInfo.ConnectedSince
@@ -396,23 +395,16 @@ func (e *Endpoint) handleTunnelConfiguration(event openconnect.TunnelConfigurati
 		state.routeSet = routeSet
 		state.preferredDomains = preferredDomains
 		state.configuration = configuration
-		state.tunnelInfo = adapter.OpenConnectTunnelInfo{
+		state.tunnelInfo = adapter.VPNTunnelInfo{
 			Server:         e.server,
 			Flavor:         e.flavor,
 			Transport:      state.tunnelInfo.Transport,
-			IPv4:           ipv4Addresses,
-			IPv6:           ipv6Addresses,
 			DNS:            configuration.DNS,
 			MTU:            configuration.MTU,
 			ConnectedSince: connectedSince,
 		}
+		state.tunnelInfo.SetAddresses(configuration.Addresses)
 	})
-	e.dnsTransportAccess.Lock()
-	dnsTransport := e.dnsTransport
-	e.dnsTransportAccess.Unlock()
-	if dnsTransport != nil {
-		dnsTransport.updateConfiguration(configuration)
-	}
 	return nil
 }
 
@@ -444,17 +436,28 @@ func (e *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			e.notifyStatusUpdated()
 			return nil
 		})
-		scope.Add(e.device.Close)
 		scope.Add(func() error {
 			e.cancelLoop()
 			return nil
 		})
+		e.deviceOptions.MemoryPressure = oomkiller.MemoryPressure(e.loopContext)
+		tunnelDevice, err := device.New(*e.deviceOptions)
+		if err != nil {
+			return err
+		}
+		scope.Add(tunnelDevice.Close)
+		tunnelDevice.SetPacketWriter(e.writePacketBuffers)
+		e.device = tunnelDevice
+		e.deviceOptions = nil
 	case adapter.StartStatePostStart:
 		var loopGroup sync.WaitGroup
 		scope.Add(func() error {
 			loopGroup.Wait()
 			return nil
 		})
+		if e.onDemand {
+			e.SetKeepIdleConnections(false)
+		}
 		err := e.client.Start()
 		if err != nil {
 			return err
@@ -477,7 +480,7 @@ func (e *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			e.readLoop(scope.Context())
 		})
 		loopGroup.Go(func() {
-			e.watchAuthForms(scope.Context())
+			e.watchClient(scope.Context())
 		})
 		loopGroup.Go(func() {
 			e.watchActiveTransport(scope.Context())
@@ -494,11 +497,9 @@ func (e *Endpoint) readLoop(ctx context.Context) {
 				return
 			}
 			e.logger.Error(E.Cause(err, "client terminated"))
-			e.setTerminalError(err)
 			return
 		}
 		err = e.device.WriteInboundBuffers(packetBuffers)
-		buf.ReleaseMulti(packetBuffers)
 		if err != nil {
 			if E.IsCanceled(err) || ctx.Err() != nil {
 				return
@@ -510,6 +511,40 @@ func (e *Endpoint) readLoop(ctx context.Context) {
 
 func (e *Endpoint) InterfaceUpdated(ctx context.Context) {
 	e.client.RestartSession()
+}
+
+func (e *Endpoint) OnDemand() bool {
+	return e.onDemand
+}
+
+func (e *Endpoint) SetKeepIdleConnections(keep bool) {
+	if keep {
+		e.client.Resume()
+	} else {
+		e.client.Suspend()
+	}
+}
+
+func (e *Endpoint) waitReady(ctx context.Context) error {
+	status := e.client.Status()
+	if status.Suspended {
+		return endpoint.ErrSuspended
+	}
+	if status.Ready && e.ready() {
+		return nil
+	}
+	if status.TerminalError != nil {
+		return status.TerminalError
+	}
+	if e.client.PendingAuthChallenge() != nil {
+		return endpoint.ErrLoginRequired
+	}
+	if !e.onDemand {
+		return endpoint.ErrNotReady
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
+	defer cancel()
+	return e.client.WaitReady(waitCtx)
 }
 
 func (e *Endpoint) PreMatchFlow(network string, destination netip.Addr) adapter.PreMatchAction {
@@ -524,6 +559,10 @@ func (e *Endpoint) PortMTU() uint32 {
 	return e.device.PortMTU()
 }
 
+func (e *Endpoint) UpstreamPort() any {
+	return e.device
+}
+
 func (e *Endpoint) AttachReturn(returnPath tun.Return) error {
 	return e.device.AttachReturn(returnPath)
 }
@@ -533,7 +572,7 @@ func (e *Endpoint) DetachReturn(returnPath tun.Return) error {
 }
 
 func (e *Endpoint) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
-	return judgeOpenConnectFlow(e.router, e.Tag(), e.Type(), e.state.Load().localAddresses, network, source, destination, firstPacket)
+	return e.judgeFlow(e.loopContext, e, e.state.Load().localAddresses, network, source, destination, firstPacket)
 }
 
 func (e *Endpoint) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
@@ -547,11 +586,11 @@ func (e *Endpoint) ready() bool {
 
 func (e *Endpoint) WritePackets(packets [][]byte) error {
 	if !e.ready() {
-		return E.New("endpoint is not ready yet")
+		return endpoint.ErrNotReady
 	}
 	err := e.client.WriteDataPackets(packets)
 	if E.IsMulti(err, openconnect.ErrDataChannelNotReady) {
-		return E.New("endpoint is not ready yet")
+		return endpoint.ErrNotReady
 	}
 	return err
 }
@@ -583,8 +622,9 @@ func (e *Endpoint) DialContext(ctx context.Context, network string, destination 
 	case N.NetworkUDP:
 		e.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 	}
-	if !e.ready() || !e.client.Ready() {
-		return nil, E.New("endpoint is not ready yet")
+	readyErr := e.waitReady(ctx)
+	if readyErr != nil {
+		return nil, readyErr
 	}
 	if destination.IsDomain() {
 		destinationAddresses, err := e.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
@@ -601,8 +641,9 @@ func (e *Endpoint) DialContext(ctx context.Context, network string, destination 
 
 func (e *Endpoint) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	e.logger.InfoContext(ctx, "outbound packet connection to ", destination)
-	if !e.ready() || !e.client.Ready() {
-		return nil, netip.Addr{}, E.New("endpoint is not ready yet")
+	readyErr := e.waitReady(ctx)
+	if readyErr != nil {
+		return nil, netip.Addr{}, readyErr
 	}
 	if destination.IsDomain() {
 		destinationAddresses, err := e.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
