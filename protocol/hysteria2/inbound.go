@@ -180,8 +180,11 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			mappingDialerOptions.BindInterface = options.BindInterface
 			mappingDialerOptions.NetNs = options.NetNs
 			mappingDialerOptions.RoutingMark = options.RoutingMark
-			if address := options.Listen.Build(netip.Addr{}).Unmap(); address.Is4() && !address.IsUnspecified() {
-				mappingDialerOptions.Inet4BindAddress = &option.BindAddress{Addr: address}
+			for _, rawListen := range options.ListenOptions.Listen {
+				if address := netip.Addr(rawListen).Unmap(); address.Is4() && !address.IsUnspecified() {
+					mappingDialerOptions.Inet4BindAddress = &option.BindAddress{Addr: address}
+					break
+				}
 			}
 			realmOptions.PortMapping, err = newPortMappingOptions(ctx, options.Realm.PortMapping, mappingDialerOptions)
 			if err != nil {
