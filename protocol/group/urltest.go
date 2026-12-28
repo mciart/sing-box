@@ -515,6 +515,11 @@ func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint
 	g.access.Unlock()
 	g.publishScores(results)
 	g.performUpdateCheck()
+	g.access.Lock()
+	if g.ticker != nil && !g.pause.IsPaused() {
+		g.ticker.Reset(g.interval)
+	}
+	g.access.Unlock()
 	return g.delayMap(), nil
 }
 
