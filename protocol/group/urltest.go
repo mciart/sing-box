@@ -301,7 +301,7 @@ type URLTestGroup struct {
 	ticker                       *time.Ticker
 	close                        chan struct{}
 	closed                       bool
-	started                      bool
+	started                      atomic.Bool
 	lastActive                   common.TypedValue[time.Time]
 }
 
@@ -386,13 +386,13 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
 func (g *URLTestGroup) PostStart() {
 	g.access.Lock()
 	defer g.access.Unlock()
-	g.started = true
+	g.started.Store(true)
 	g.lastActive.Store(time.Now())
 	go g.CheckOutbounds(g.ctx, false)
 }
 
 func (g *URLTestGroup) Touch() {
-	if !g.started {
+	if !g.started.Load() {
 		return
 	}
 	g.access.Lock()
@@ -443,7 +443,7 @@ func (g *URLTestGroup) RecordDialFailure(outboundTag string, destination M.Socks
 		return
 	}
 	g.access.Lock()
-	if !g.started || g.closed || g.selected == nil || g.selected.Tag() != outboundTag {
+	if !g.started.Load() || g.closed || g.selected == nil || g.selected.Tag() != outboundTag {
 		g.access.Unlock()
 		return
 	}
