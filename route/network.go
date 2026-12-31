@@ -14,6 +14,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/settings"
+	"github.com/sagernet/sing-box/common/sourceaddr"
 	"github.com/sagernet/sing-box/common/taskmonitor"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
@@ -38,10 +39,14 @@ type NetworkManager struct {
 	logger                  logger.ContextLogger
 	router                  adapter.Router
 	interfaceFinder         *control.DefaultInterfaceFinder
+	sourceAddresses         sourceaddr.Table
 	networkInterfaces       common.TypedValue[[]adapter.NetworkInterface]
 	autoDetectInterface     bool
 	defaultOptions          adapter.NetworkOptions
 	autoRedirectOutputMark  uint32
+	hostPort                common.TypedValue[tun.RoutedPort]
+	bridgeInterfaceAccess   sync.Mutex
+	bridgeInterfaces        []string
 	networkMonitor          tun.NetworkUpdateMonitor
 	interfaceMonitor        tun.DefaultInterfaceMonitor
 	packageManager          tun.PackageManager
@@ -55,6 +60,7 @@ type NetworkManager struct {
 	wifiMonitor             settings.WIFIMonitor
 	wifiState               adapter.WIFIState
 	networkEnvironment      uint64
+	gatewayMACAddresses     []string
 	stateAccess             sync.RWMutex
 	environmentUpdateAccess sync.Mutex
 	environmentUpdateTimer  *time.Timer
@@ -117,6 +123,9 @@ func NewNetworkManager(ctx context.Context, logger logger.ContextLogger, options
 			return nil, E.New("`auto_detect_interface` is required by `default_network_strategy`")
 		}
 	}
+	if nm.platformInterface != nil && nm.platformInterface.UsePlatformNetworkInterfaces() {
+		nm.interfaceFinder = control.NewInterfaceFinder(nm.platformInterfaces)
+	}
 	usePlatformDefaultInterfaceMonitor := nm.platformInterface != nil && nm.platformInterface.UsePlatformDefaultInterfaceMonitor()
 	enforceInterfaceMonitor := options.AutoDetectInterface
 	if !usePlatformDefaultInterfaceMonitor {
@@ -166,6 +175,11 @@ func (r *NetworkManager) Start(stage adapter.StartStage, scope *adapter.Scope) e
 			scope.Add(r.networkMonitor.Close)
 		}
 		if r.interfaceMonitor != nil {
+			sourceAddressUpdate := r.interfaceFinder.RegisterInterfaceUpdateCallback(r.sourceAddresses.Update)
+			scope.Add(func() error {
+				r.interfaceFinder.UnregisterInterfaceUpdateCallback(sourceAddressUpdate)
+				return nil
+			})
 			monitor.Start("initialize interface monitor")
 			err := r.interfaceMonitor.Start()
 			monitor.Finish()
@@ -310,58 +324,65 @@ func (r *NetworkManager) InterfaceFinder() control.InterfaceFinder {
 	return r.interfaceFinder
 }
 
+func (r *NetworkManager) SourceAddresses() *sourceaddr.Table {
+	return &r.sourceAddresses
+}
+
 func (r *NetworkManager) UpdateInterfaces() error {
 	defer r.postUpdateNetworkEnvironment()
-	if r.platformInterface == nil || !r.platformInterface.UsePlatformNetworkInterfaces() {
-		return r.interfaceFinder.Update()
-	} else {
-		interfaces, err := r.platformInterface.NetworkInterfaces()
-		if err != nil {
-			return err
-		}
-		if C.IsDarwin {
-			err = r.interfaceFinder.Update()
-			if err != nil {
-				return err
-			}
-			// NEInterface only provides name,index and type
-			interfaces = common.Map(interfaces, func(it adapter.NetworkInterface) adapter.NetworkInterface {
-				iif, _ := r.interfaceFinder.ByIndex(it.Index)
-				if iif != nil {
-					it.Interface = *iif
-				}
-				return it
-			})
-		} else {
-			r.interfaceFinder.UpdateInterfaces(common.Map(interfaces, func(it adapter.NetworkInterface) control.Interface { return it.Interface }))
-		}
-		oldInterfaces := r.networkInterfaces.Load()
-		newInterfaces := common.Filter(interfaces, func(it adapter.NetworkInterface) bool {
-			return it.Flags&net.FlagUp != 0
-		})
-		r.networkInterfaces.Store(newInterfaces)
-		if len(newInterfaces) > 0 && !slices.EqualFunc(oldInterfaces, newInterfaces, func(oldInterface adapter.NetworkInterface, newInterface adapter.NetworkInterface) bool {
-			return oldInterface.Interface.Index == newInterface.Interface.Index &&
-				oldInterface.Interface.Name == newInterface.Interface.Name &&
-				oldInterface.Interface.Flags == newInterface.Interface.Flags &&
-				oldInterface.Type == newInterface.Type &&
-				oldInterface.Expensive == newInterface.Expensive &&
-				oldInterface.Constrained == newInterface.Constrained
-		}) {
-			r.logger.Info("updated available networks: ", strings.Join(common.Map(newInterfaces, func(it adapter.NetworkInterface) string {
-				var options []string
-				options = append(options, F.ToString(it.Type))
-				if it.Expensive {
-					options = append(options, "expensive")
-				}
-				if it.Constrained {
-					options = append(options, "constrained")
-				}
-				return F.ToString(it.Name, " (", strings.Join(options, ", "), ")")
-			}), ", "))
-		}
-		return nil
+	return r.interfaceFinder.Update()
+}
+
+func (r *NetworkManager) platformInterfaces() ([]control.Interface, error) {
+	interfaces, err := r.platformInterface.NetworkInterfaces()
+	if err != nil {
+		return nil, err
 	}
+	var systemInterfaces []control.Interface
+	if C.IsDarwin {
+		systemFinder := control.NewDefaultInterfaceFinder()
+		err = systemFinder.Update()
+		if err != nil {
+			return nil, err
+		}
+		systemInterfaces = systemFinder.Interfaces()
+		// NEInterface only provides name,index and type
+		interfaces = common.Map(interfaces, func(it adapter.NetworkInterface) adapter.NetworkInterface {
+			iif, _ := systemFinder.ByIndex(it.Index)
+			if iif != nil {
+				it.Interface = *iif
+			}
+			return it
+		})
+	} else {
+		systemInterfaces = common.Map(interfaces, func(it adapter.NetworkInterface) control.Interface { return it.Interface })
+	}
+	oldInterfaces := r.networkInterfaces.Load()
+	newInterfaces := common.Filter(interfaces, func(it adapter.NetworkInterface) bool {
+		return it.Flags&net.FlagUp != 0
+	})
+	r.networkInterfaces.Store(newInterfaces)
+	if len(newInterfaces) > 0 && !slices.EqualFunc(oldInterfaces, newInterfaces, func(oldInterface adapter.NetworkInterface, newInterface adapter.NetworkInterface) bool {
+		return oldInterface.Interface.Index == newInterface.Interface.Index &&
+			oldInterface.Interface.Name == newInterface.Interface.Name &&
+			oldInterface.Interface.Flags == newInterface.Interface.Flags &&
+			oldInterface.Type == newInterface.Type &&
+			oldInterface.Expensive == newInterface.Expensive &&
+			oldInterface.Constrained == newInterface.Constrained
+	}) {
+		r.logger.Info("updated available networks: ", strings.Join(common.Map(newInterfaces, func(it adapter.NetworkInterface) string {
+			var options []string
+			options = append(options, F.ToString(it.Type))
+			if it.Expensive {
+				options = append(options, "expensive")
+			}
+			if it.Constrained {
+				options = append(options, "constrained")
+			}
+			return F.ToString(it.Name, " (", strings.Join(options, ", "), ")")
+		}), ", "))
+	}
+	return systemInterfaces, nil
 }
 
 func (r *NetworkManager) DefaultNetworkInterface() *adapter.NetworkInterface {
@@ -386,11 +407,20 @@ func (r *NetworkManager) NetworkInterfaces() []adapter.NetworkInterface {
 	return r.networkInterfaces.Load()
 }
 
+func (r *NetworkManager) GatewayAddresses(interfaceIndex int) []netip.Addr {
+	for _, iif := range r.NetworkInterfaces() {
+		if iif.Index == interfaceIndex && len(iif.Gateways) != 0 {
+			return iif.Gateways
+		}
+	}
+	return control.GatewayAddresses(interfaceIndex)
+}
+
 func (r *NetworkManager) AutoDetectInterface() bool {
 	return r.autoDetectInterface
 }
 
-func (r *NetworkManager) AutoDetectInterfaceFunc() control.Func {
+func (r *NetworkManager) AutoDetectInterfaceFunc(selected **control.Interface) control.Func {
 	if r.platformInterface != nil && r.platformInterface.UsePlatformAutoDetectInterfaceControl() {
 		return func(network, address string, conn syscall.RawConn) error {
 			return control.Raw(conn, func(fd uintptr) error {
@@ -403,15 +433,21 @@ func (r *NetworkManager) AutoDetectInterfaceFunc() control.Func {
 		}
 		return control.BindToInterfaceFunc(r.interfaceFinder, func(network string, address string) (interfaceName string, interfaceIndex int, err error) {
 			remoteAddr := M.ParseSocksaddr(address).Addr
-			if remoteAddr.IsValid() {
+			if remoteAddr.IsValid() && !remoteAddr.IsUnspecified() {
 				iif, err := r.interfaceFinder.ByAddr(remoteAddr)
 				if err == nil {
+					if selected != nil {
+						*selected = iif
+					}
 					return iif.Name, iif.Index, nil
 				}
 			}
 			defaultInterface := r.interfaceMonitor.DefaultInterface()
 			if defaultInterface == nil {
 				return "", -1, tun.ErrNoRoute
+			}
+			if selected != nil {
+				*selected = defaultInterface
 			}
 			return defaultInterface.Name, defaultInterface.Index, nil
 		})
@@ -443,6 +479,31 @@ func (r *NetworkManager) RegisterAutoRedirectOutputMark(mark uint32) error {
 
 func (r *NetworkManager) AutoRedirectOutputMark() uint32 {
 	return r.autoRedirectOutputMark
+}
+
+func (r *NetworkManager) RegisterHostPort(port tun.RoutedPort) {
+	if r.hostPort.Load() != nil {
+		return
+	}
+	r.hostPort.Store(port)
+}
+
+func (r *NetworkManager) HostPort() tun.RoutedPort {
+	return r.hostPort.Load()
+}
+
+func (r *NetworkManager) RegisterBridgeInterface(interfaceName string) {
+	r.bridgeInterfaceAccess.Lock()
+	defer r.bridgeInterfaceAccess.Unlock()
+	if !slices.Contains(r.bridgeInterfaces, interfaceName) {
+		r.bridgeInterfaces = append(r.bridgeInterfaces, interfaceName)
+	}
+}
+
+func (r *NetworkManager) BridgeInterfaces() []string {
+	r.bridgeInterfaceAccess.Lock()
+	defer r.bridgeInterfaceAccess.Unlock()
+	return slices.Clone(r.bridgeInterfaces)
 }
 
 func (r *NetworkManager) AutoRedirectOutputMarkFunc() control.Func {
@@ -538,6 +599,16 @@ func (r *NetworkManager) FlushSystemDNSCache() {
 		flusher, isFlusher := inbound.(adapter.SystemDNSCacheFlusher)
 		if isFlusher {
 			flusher.FlushSystemDNSCache()
+		}
+	}
+}
+
+func (r *NetworkManager) ReleaseMemory(ctx context.Context) {
+	r.ResetNetwork(ctx)
+	for _, outbound := range r.outbound.Outbounds() {
+		keeper, isKeeper := outbound.(adapter.IdleConnectionKeeper)
+		if isKeeper {
+			keeper.CloseIdleConnections()
 		}
 	}
 }

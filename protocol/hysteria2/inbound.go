@@ -176,9 +176,19 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			IPVersion: options.Realm.IPVersion,
 		}
 		if options.Realm.PortMapping != nil && options.Realm.PortMapping.Enabled {
-			realmOptions.PortMapping = &realm.PortMappingOptions{
-				Timeout:  time.Duration(options.Realm.PortMapping.Timeout),
-				Lifetime: time.Duration(options.Realm.PortMapping.Lifetime),
+			var mappingDialerOptions option.DialerOptions
+			mappingDialerOptions.BindInterface = options.BindInterface
+			mappingDialerOptions.NetNs = options.NetNs
+			mappingDialerOptions.RoutingMark = options.RoutingMark
+			for _, rawListen := range options.ListenOptions.Listen {
+				if address := netip.Addr(rawListen).Unmap(); address.Is4() && !address.IsUnspecified() {
+					mappingDialerOptions.Inet4BindAddress = &option.BindAddress{Addr: address}
+					break
+				}
+			}
+			realmOptions.PortMapping, err = newPortMappingOptions(ctx, options.Realm.PortMapping, mappingDialerOptions)
+			if err != nil {
+				return nil, err
 			}
 		}
 	}

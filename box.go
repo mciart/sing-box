@@ -13,6 +13,7 @@ import (
 	"github.com/sagernet/sing-box/common/certificate"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/httpclient"
+	"github.com/sagernet/sing-box/common/leakcheck"
 	"github.com/sagernet/sing-box/common/netns"
 	"github.com/sagernet/sing-box/common/taskmonitor"
 	"github.com/sagernet/sing-box/common/tls"
@@ -233,6 +234,21 @@ func New(options Options) (*Box, error) {
 		return nil, E.Cause(err, "initialize network manager")
 	}
 	service.MustRegister[adapter.NetworkManager](ctx, networkManager)
+	for _, detour := range []option.OutboundReference{
+		common.PtrValueOrDefault(routeOptions.GeoIP).DownloadDetour,
+		common.PtrValueOrDefault(routeOptions.Geosite).DownloadDetour,
+	} {
+		err = outboundManager.BindReference(detour, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, client := range options.HTTPClients {
+		err = outboundManager.BindReference(client.Detour, nil)
+		if err != nil {
+			return nil, E.Cause(err, "http_client[", client.Tag, "]")
+		}
+	}
 	// Must register after ConnectionManager: the Apple HTTP engine's proxy bridge reads it from the context when Manager.Start resolves the default client.
 	httpClientManager := httpclient.NewManager(ctx, logFactory.NewLogger("httpclient"), options.HTTPClients, routeOptions.DefaultHTTPClient)
 	service.MustRegister[adapter.HTTPClientManager](ctx, httpClientManager)
@@ -280,6 +296,24 @@ func New(options Options) (*Box, error) {
 		)
 		if err != nil {
 			return nil, E.Cause(err, "initialize DNS server[", i, "]")
+		}
+	}
+	for i, certificateProviderOptions := range options.CertificateProviders {
+		var tag string
+		if certificateProviderOptions.Tag != "" {
+			tag = certificateProviderOptions.Tag
+		} else {
+			tag = F.ToString(i)
+		}
+		err = certificateProviderManager.Create(
+			ctx,
+			logFactory.NewLogger(F.ToString("certificate-provider/", certificateProviderOptions.Type, "[", tag, "]")),
+			tag,
+			certificateProviderOptions.Type,
+			certificateProviderOptions.Options,
+		)
+		if err != nil {
+			return nil, E.Cause(err, "initialize certificate provider[", i, "]")
 		}
 	}
 	for i, inboundOptions := range options.Inbounds {
@@ -369,24 +403,6 @@ func New(options Options) (*Box, error) {
 		)
 		if err != nil {
 			return nil, E.Cause(err, "initialize endpoint[", i, "]")
-		}
-	}
-	for i, certificateProviderOptions := range options.CertificateProviders {
-		var tag string
-		if certificateProviderOptions.Tag != "" {
-			tag = certificateProviderOptions.Tag
-		} else {
-			tag = F.ToString(i)
-		}
-		err = certificateProviderManager.Create(
-			ctx,
-			logFactory.NewLogger(F.ToString("certificate-provider/", certificateProviderOptions.Type, "[", tag, "]")),
-			tag,
-			certificateProviderOptions.Type,
-			certificateProviderOptions.Options,
-		)
-		if err != nil {
-			return nil, E.Cause(err, "initialize certificate provider[", i, "]")
 		}
 	}
 	httpClientManager.Initialize(func() (*httpclient.ManagedTransport, error) {
@@ -677,6 +693,10 @@ func (s *Box) start() error {
 }
 
 func (s *Box) Close() error {
+	if check := service.PtrFromContext[leakcheck.Check](s.scope.Context()); check != nil {
+		stop := check.WatchClose()
+		defer stop()
+	}
 	return s.scope.Close()
 }
 

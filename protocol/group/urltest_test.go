@@ -274,26 +274,26 @@ func TestPassiveFailureTracker(t *testing.T) {
 func TestURLTestOptionsValidation(t *testing.T) {
 	t.Parallel()
 	_, err := NewURLTest(t.Context(), nil, nil, "urltest", option.URLTestOutboundOptions{
-		Outbounds: []string{"de"},
+		Outbounds: []option.OutboundReference{{Tag: "de"}},
 		Mode:      "sideways",
 	})
 	require.Error(t, err)
 
 	_, err = NewURLTest(t.Context(), nil, nil, "urltest", option.URLTestOutboundOptions{
-		Outbounds:   []string{"de"},
+		Outbounds:   []option.OutboundReference{{Tag: "de"}},
 		MaxLossRate: 1.5,
 	})
 	require.Error(t, err)
 
 	_, err = NewURLTest(t.Context(), nil, nil, "urltest", option.URLTestOutboundOptions{
-		Outbounds:         []string{"de"},
+		Outbounds:         []option.OutboundReference{{Tag: "de"}},
 		FastProbeCooldown: badoption.Duration(-time.Second),
 	})
 	require.Error(t, err)
 
 	// Legacy "samples" maps to "window" when "window" is unset
 	out, err := NewURLTest(t.Context(), nil, nil, "urltest", option.URLTestOutboundOptions{
-		Outbounds: []string{"de"},
+		Outbounds: []option.OutboundReference{{Tag: "de"}},
 		Samples:   7,
 	})
 	require.NoError(t, err)

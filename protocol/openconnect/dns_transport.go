@@ -3,8 +3,6 @@ package openconnect
 import (
 	"context"
 	"net/netip"
-	"os"
-	"strings"
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -41,7 +39,9 @@ type DNSTransport struct {
 	closed                 bool
 	routes                 []openConnectDNSRoute
 	searchDomains          []string
+	serverAddresses        []netip.Addr
 	defaultResolvers       []adapter.DNSTransport
+	environment            []string
 	resolverScope          *adapter.Scope
 }
 
@@ -83,7 +83,9 @@ func (t *DNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) err
 		t.closed = true
 		t.routes = nil
 		t.searchDomains = nil
+		t.serverAddresses = nil
 		t.defaultResolvers = nil
+		t.environment = nil
 		t.resolverScope = nil
 		t.access.Unlock()
 		if resolverScope != nil {
@@ -116,6 +118,7 @@ func (t *DNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) err
 
 func (t *DNSTransport) updateConfiguration(configuration openconnecttransport.Configuration) {
 	resolverByAddress := make(map[netip.Addr]adapter.DNSTransport)
+	var serverAddresses []netip.Addr
 	resolverFor := func(address netip.Addr) adapter.DNSTransport {
 		if !address.IsValid() {
 			return nil
@@ -124,6 +127,7 @@ func (t *DNSTransport) updateConfiguration(configuration openconnecttransport.Co
 		if loaded {
 			return resolver
 		}
+		serverAddresses = append(serverAddresses, address)
 		resolver = transport.NewUDPRaw(
 			t.logger,
 			dns.NewTransportAdapter(C.DNSTypeUDP, t.Tag()+"/"+address.String(), nil),
@@ -198,6 +202,11 @@ func (t *DNSTransport) updateConfiguration(configuration openconnecttransport.Co
 	if !t.acceptDefaultResolvers || !configuration.TunnelAllDNS && (len(configuration.SplitDNS) > 0 || len(configuration.SplitDNSRules) > 0) {
 		defaultResolvers = nil
 	}
+	environment := common.Map(defaultResolvers, adapter.DNSTransport.Tag)
+	for _, route := range routes {
+		environment = append(append(environment, route.domain), common.Map(route.resolvers, adapter.DNSTransport.Tag)...)
+	}
+	environment = append(environment, searchDomains...)
 
 	resolverScope := adapter.NewScope(t.ctx, t.logger)
 	for _, resolver := range resolverByAddress {
@@ -217,7 +226,9 @@ func (t *DNSTransport) updateConfiguration(configuration openconnecttransport.Co
 	oldResolverScope := t.resolverScope
 	t.routes = routes
 	t.searchDomains = searchDomains
+	t.serverAddresses = serverAddresses
 	t.defaultResolvers = defaultResolvers
+	t.environment = environment
 	t.resolverScope = resolverScope
 	t.access.Unlock()
 	if oldResolverScope != nil {
@@ -243,6 +254,24 @@ func (t *DNSTransport) Reset() {
 	}
 }
 
+func (t *DNSTransport) ServerAddresses() []netip.Addr {
+	t.access.RLock()
+	defer t.access.RUnlock()
+	return t.serverAddresses
+}
+
+func (t *DNSTransport) SearchDomains() []string {
+	t.access.RLock()
+	defer t.access.RUnlock()
+	return t.searchDomains
+}
+
+func (t *DNSTransport) Environment() []string {
+	t.access.RLock()
+	defer t.access.RUnlock()
+	return t.environment
+}
+
 func (t *DNSTransport) PreferredDomain(domain string) bool {
 	canonicalDomain := mDNS.Fqdn(canonicalOpenConnectDomain(domain))
 	t.access.RLock()
@@ -257,104 +286,29 @@ func (t *DNSTransport) PreferredDomain(domain string) bool {
 }
 
 func (t *DNSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
-	done := make(chan struct{})
-	var response *mDNS.Msg
-	var err error
-	t.ExchangeAsync(ctx, message, func(callbackResponse *mDNS.Msg, callbackErr error) {
-		response = callbackResponse
-		err = callbackErr
-		close(done)
-	})
-	<-done
-	return response, err
+	return transport.ExchangeSync(ctx, t, message)
 }
 
 func (t *DNSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
-	if len(message.Question) != 1 {
-		callback(nil, os.ErrInvalid)
-		return
+	var searchDomains []string
+	if t.acceptSearchDomain {
+		searchDomains = t.SearchDomains()
 	}
+	transport.ExchangeWithSearchDomains(ctx, message, searchDomains, t.selectResolvers, callback)
+}
+
+func (t *DNSTransport) selectResolvers(name string, _ bool) []adapter.DNSTransport {
 	t.access.RLock()
-	searchDomains := append([]string(nil), t.searchDomains...)
-	t.access.RUnlock()
-	if t.acceptSearchDomain && len(searchDomains) > 0 && mDNS.CountLabel(message.Question[0].Name) == 1 {
-		t.exchangeWithSearchDomains(ctx, message, searchDomains, callback)
-		return
-	}
-	t.exchangeOnce(ctx, message, callback)
-}
-
-func (t *DNSTransport) exchangeWithSearchDomains(ctx context.Context, message *mDNS.Msg, searchDomains []string, callback func(response *mDNS.Msg, err error)) {
-	originalQuestion := message.Question[0]
-	singleLabel := strings.TrimSuffix(originalQuestion.Name, ".")
-	exchangers := make([]transport.AsyncExchanger, 0, len(searchDomains)+1)
-	for _, searchDomain := range searchDomains {
-		expandedName := singleLabel + "." + searchDomain
-		exchangers = append(exchangers, func(exchangeCtx context.Context, exchangeCallback func(response *mDNS.Msg, err error)) {
-			question := originalQuestion
-			question.Name = expandedName
-			rewritten := *message
-			rewritten.Question = []mDNS.Question{question}
-			t.exchangeOnce(exchangeCtx, &rewritten, func(response *mDNS.Msg, err error) {
-				if err == nil {
-					restoreOpenConnectDNSQuestion(response, expandedName, originalQuestion)
-				}
-				exchangeCallback(response, err)
-			})
-		})
-	}
-	exchangers = append(exchangers, func(exchangeCtx context.Context, exchangeCallback func(response *mDNS.Msg, err error)) {
-		t.exchangeOnce(exchangeCtx, message, exchangeCallback)
-	})
-	transport.ExchangeSequential(ctx, exchangers, func(response *mDNS.Msg, err error) bool {
-		return err == nil && response.Rcode != mDNS.RcodeNameError
-	}, callback)
-}
-
-func restoreOpenConnectDNSQuestion(response *mDNS.Msg, expandedName string, originalQuestion mDNS.Question) {
-	response.Question = []mDNS.Question{originalQuestion}
-	for _, record := range response.Answer {
-		if strings.EqualFold(record.Header().Name, expandedName) {
-			record.Header().Name = originalQuestion.Name
+	defer t.access.RUnlock()
+	resolvers := t.defaultResolvers
+	matchedLength := -1
+	for _, route := range t.routes {
+		if len(route.domain) > matchedLength && mDNS.IsSubDomain(route.domain, name) {
+			matchedLength = len(route.domain)
+			resolvers = route.resolvers
 		}
 	}
-}
-
-func (t *DNSTransport) exchangeOnce(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
-	question := message.Question[0]
-	t.access.RLock()
-	routes := t.routes
-	defaultResolvers := t.defaultResolvers
-	t.access.RUnlock()
-	var matchedResolvers []adapter.DNSTransport
-	matchedDomainLength := -1
-	for _, route := range routes {
-		if len(route.domain) > matchedDomainLength && mDNS.IsSubDomain(route.domain, question.Name) {
-			matchedDomainLength = len(route.domain)
-			matchedResolvers = route.resolvers
-		}
-	}
-	if matchedDomainLength != -1 {
-		if len(matchedResolvers) == 0 {
-			callback(nil, dns.RcodeNameError)
-			return
-		}
-		transport.ExchangeSequential(ctx, openConnectDNSExchangers(matchedResolvers, message), nil, callback)
-		return
-	}
-	if len(defaultResolvers) == 0 {
-		callback(nil, dns.RcodeNameError)
-		return
-	}
-	transport.ExchangeSequential(ctx, openConnectDNSExchangers(defaultResolvers, message), nil, callback)
-}
-
-func openConnectDNSExchangers(resolvers []adapter.DNSTransport, message *mDNS.Msg) []transport.AsyncExchanger {
-	return common.Map(resolvers, func(resolver adapter.DNSTransport) transport.AsyncExchanger {
-		return func(ctx context.Context, callback func(response *mDNS.Msg, err error)) {
-			resolver.ExchangeAsync(ctx, message, callback)
-		}
-	})
+	return resolvers
 }
 
 func (t *DNSTransport) collectResolversLocked() []adapter.DNSTransport {
@@ -373,3 +327,9 @@ func (t *DNSTransport) collectResolversLocked() []adapter.DNSTransport {
 	}
 	return resolvers
 }
+
+var (
+	_ adapter.DNSTransportWithPreferredDomain = (*DNSTransport)(nil)
+	_ adapter.DNSTransportWithConfiguration   = (*DNSTransport)(nil)
+	_ adapter.DNSTransportWithEnvironment     = (*DNSTransport)(nil)
+)

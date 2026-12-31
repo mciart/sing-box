@@ -16,6 +16,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	sQUIC "github.com/sagernet/sing-quic"
+	congestion_meta2 "github.com/sagernet/sing-quic/congestion_meta2"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
@@ -121,11 +122,13 @@ func (t *Transport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg,
 				&quic.Config{
 					InitialPacketSize: 1200,
 				},
+				nil,
 			)
 			if err != nil {
 				rawConn.Close()
 				return nil, E.Cause(err, "establish QUIC connection")
 			}
+			earlyConnection.SetCongestionControl(congestion_meta2.NewBbrSenderWithProfile(earlyConnection.InitialPacketSize(), congestion_meta2.ProfileStandard))
 			// quic-go does not take ownership of the packet conn passed to
 			// DialEarly: when the connection ends it only stops reading.
 			go func() {

@@ -13,13 +13,16 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/listener"
+	"github.com/sagernet/sing-box/common/sourceaddr"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/service/powerreport"
+	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
@@ -27,23 +30,19 @@ import (
 	"github.com/database64128/tfo-go/v2"
 )
 
-var (
-	_ ParallelNetworkDialer = (*DefaultDialer)(nil)
-	_ UDPListener           = (*DefaultDialer)(nil)
-)
+var _ ParallelNetworkDialer = (*DefaultDialer)(nil)
 
 type DefaultDialer struct {
-	dialer4                tfo.Dialer
-	dialer6                tfo.Dialer
-	udpDialer4             net.Dialer
-	udpDialer6             net.Dialer
+	dialer                 tfo.Dialer
 	udpListener            net.ListenConfig
-	udpAddr4               string
-	udpAddr6               string
+	udpBindPort            uint16
+	bind4                  option.BindAddress
+	bind6                  option.BindAddress
+	sourceAddresses        *sourceaddr.Table
 	netns                  string
-	tcpFastOpen            bool
 	bindInterface          string
 	autoDetectBindFunc     control.Func
+	baseControl            control.Func
 	connectionManager      adapter.ConnectionManager
 	networkManager         adapter.NetworkManager
 	powerManager           *powerreport.Manager
@@ -65,7 +64,7 @@ func NewDefault(ctx context.Context, options option.DialerOptions) (*DefaultDial
 
 	var (
 		dialer                 net.Dialer
-		listener               net.ListenConfig
+		listenConfig           net.ListenConfig
 		interfaceFinder        control.InterfaceFinder
 		bindInterface          string
 		networkStrategy        *C.NetworkStrategy
@@ -80,6 +79,9 @@ func NewDefault(ctx context.Context, options option.DialerOptions) (*DefaultDial
 	} else {
 		interfaceFinder = control.NewDefaultInterfaceFinder()
 	}
+	socketBufferFunc := control.UDPSocketBuffer(listener.UDPSocketBufferSize())
+	dialer.Control = control.Append(dialer.Control, socketBufferFunc)
+	listenConfig.Control = control.Append(listenConfig.Control, socketBufferFunc)
 	if options.BindInterface != "" {
 		if !(C.IsLinux || C.IsDarwin || C.IsWindows) {
 			return nil, E.New("`bind_interface` is only supported on Linux, macOS and Windows")
@@ -91,7 +93,7 @@ func NewDefault(ctx context.Context, options option.DialerOptions) (*DefaultDial
 			}
 		}
 		dialer.Control = control.Append(dialer.Control, bindFunc)
-		listener.Control = control.Append(listener.Control, bindFunc)
+		listenConfig.Control = control.Append(listenConfig.Control, bindFunc)
 		bindInterface = options.BindInterface
 	}
 	if options.RoutingMark > 0 {
@@ -99,7 +101,7 @@ func NewDefault(ctx context.Context, options option.DialerOptions) (*DefaultDial
 			return nil, E.New("`routing_mark` is only supported on Linux")
 		}
 		dialer.Control = control.Append(dialer.Control, setMarkWrapper(networkManager, uint32(options.RoutingMark), false))
-		listener.Control = control.Append(listener.Control, setMarkWrapper(networkManager, uint32(options.RoutingMark), false))
+		listenConfig.Control = control.Append(listenConfig.Control, setMarkWrapper(networkManager, uint32(options.RoutingMark), false))
 	}
 	disableDefaultBind := options.BindInterface != "" || options.Inet4BindAddress != nil || options.Inet6BindAddress != nil
 	if disableDefaultBind || options.TCPFastOpen {
@@ -130,34 +132,32 @@ func NewDefault(ctx context.Context, options option.DialerOptions) (*DefaultDial
 				}
 				bindFunc := networkManager.ProtectFunc()
 				dialer.Control = control.Append(dialer.Control, bindFunc)
-				listener.Control = control.Append(listener.Control, bindFunc)
+				listenConfig.Control = control.Append(listenConfig.Control, bindFunc)
 			} else {
-				bindFunc := networkManager.AutoDetectInterfaceFunc()
-				dialer.Control = control.Append(dialer.Control, bindFunc)
-				autoDetectBindFunc = bindFunc
+				autoDetectBindFunc = networkManager.AutoDetectInterfaceFunc(nil)
 			}
 		} else if defaultOptions.BindInterface != "" && !disableDefaultBind && options.NetNs == "" {
 			bindFunc := control.BindToInterface(networkManager.InterfaceFinder(), defaultOptions.BindInterface, -1)
 			dialer.Control = control.Append(dialer.Control, bindFunc)
-			listener.Control = control.Append(listener.Control, bindFunc)
+			listenConfig.Control = control.Append(listenConfig.Control, bindFunc)
 			bindInterface = defaultOptions.BindInterface
 		}
 		if options.RoutingMark == 0 && defaultOptions.RoutingMark != 0 {
 			dialer.Control = control.Append(dialer.Control, setMarkWrapper(networkManager, defaultOptions.RoutingMark, true))
-			listener.Control = control.Append(listener.Control, setMarkWrapper(networkManager, defaultOptions.RoutingMark, true))
+			listenConfig.Control = control.Append(listenConfig.Control, setMarkWrapper(networkManager, defaultOptions.RoutingMark, true))
 		}
 	}
 	if networkManager != nil {
 		markFunc := networkManager.AutoRedirectOutputMarkFunc()
 		dialer.Control = control.Append(dialer.Control, markFunc)
-		listener.Control = control.Append(listener.Control, markFunc)
+		listenConfig.Control = control.Append(listenConfig.Control, markFunc)
 	}
 	if options.ReuseAddr {
-		listener.Control = control.Append(listener.Control, control.ReuseAddr())
+		listenConfig.Control = control.Append(listenConfig.Control, control.ReuseAddr())
 	}
 	if options.ProtectPath != "" {
 		dialer.Control = control.Append(dialer.Control, control.ProtectPath(options.ProtectPath))
-		listener.Control = control.Append(listener.Control, control.ProtectPath(options.ProtectPath))
+		listenConfig.Control = control.Append(listenConfig.Control, control.ProtectPath(options.ProtectPath))
 	}
 	if options.BindAddressNoPort {
 		if !C.IsLinux {
@@ -206,51 +206,38 @@ func NewDefault(ctx context.Context, options option.DialerOptions) (*DefaultDial
 	}
 	if udpFragment {
 		dialer.Control = control.Append(dialer.Control, control.EnableUDPFragment())
-		listener.Control = control.Append(listener.Control, control.EnableUDPFragment())
+		listenConfig.Control = control.Append(listenConfig.Control, control.EnableUDPFragment())
 	} else {
 		dialer.Control = control.Append(dialer.Control, control.DisableUDPFragment())
-		listener.Control = control.Append(listener.Control, control.DisableUDPFragment())
+		listenConfig.Control = control.Append(listenConfig.Control, control.DisableUDPFragment())
 	}
-	var (
-		dialer4    = dialer
-		udpDialer4 = dialer
-		udpAddr4   string
-	)
-	if options.Inet4BindAddress != nil {
-		bindAddr := options.Inet4BindAddress.Build(netip.IPv4Unspecified())
-		dialer4.LocalAddr = &net.TCPAddr{IP: bindAddr.AsSlice()}
-		udpDialer4.LocalAddr = &net.UDPAddr{IP: bindAddr.AsSlice(), Port: int(options.UDPBindPort)}
-		udpAddr4 = M.SocksaddrFrom(bindAddr, options.UDPBindPort).String()
-	} else if options.UDPBindPort != 0 {
-		udpDialer4.LocalAddr = &net.UDPAddr{IP: net.IPv4zero, Port: int(options.UDPBindPort)}
-		udpAddr4 = M.SocksaddrFrom(netip.IPv4Unspecified(), options.UDPBindPort).String()
+	bind4 := common.PtrValueOrDefault(options.Inet4BindAddress)
+	bind6 := common.PtrValueOrDefault(options.Inet6BindAddress)
+	if bind4.Addr.Is6() || bind4.Prefix.Addr().Is6() {
+		return nil, E.New("inet4_bind_address requires an IPv4 address or prefix")
 	}
-	var (
-		dialer6    = dialer
-		udpDialer6 = dialer
-		udpAddr6   string
-	)
-	if options.Inet6BindAddress != nil {
-		bindAddr := options.Inet6BindAddress.Build(netip.IPv6Unspecified())
-		dialer6.LocalAddr = &net.TCPAddr{IP: bindAddr.AsSlice()}
-		udpDialer6.LocalAddr = &net.UDPAddr{IP: bindAddr.AsSlice(), Port: int(options.UDPBindPort)}
-		udpAddr6 = M.SocksaddrFrom(bindAddr, options.UDPBindPort).String()
-	} else if options.UDPBindPort != 0 {
-		udpDialer6.LocalAddr = &net.UDPAddr{IP: net.IPv6unspecified, Port: int(options.UDPBindPort)}
-		udpAddr6 = M.SocksaddrFrom(netip.IPv6Unspecified(), options.UDPBindPort).String()
+	if bind6.Addr.Unmap().Is4() || bind6.Prefix.Addr().Unmap().Is4() {
+		return nil, E.New("inet6_bind_address requires an IPv6 address or prefix")
 	}
-	tcpDialer4 := tfo.Dialer{Dialer: dialer4, DisableTFO: !options.TCPFastOpen}
-	tcpDialer6 := tfo.Dialer{Dialer: dialer6, DisableTFO: !options.TCPFastOpen}
+	var sourceAddresses *sourceaddr.Table
+	if bind4.Prefix.IsValid() || bind6.Prefix.IsValid() {
+		if networkManager != nil && options.NetNs == "" {
+			sourceAddresses = networkManager.SourceAddresses()
+		} else {
+			sourceAddresses = new(sourceaddr.Table)
+		}
+	}
+	baseControl := dialer.Control
+	dialer.Control = control.Append(baseControl, autoDetectBindFunc)
 	defaultDialer := &DefaultDialer{
-		dialer4:                tcpDialer4,
-		dialer6:                tcpDialer6,
-		udpDialer4:             udpDialer4,
-		udpDialer6:             udpDialer6,
-		udpListener:            listener,
-		udpAddr4:               udpAddr4,
-		udpAddr6:               udpAddr6,
+		baseControl:            baseControl,
+		dialer:                 tfo.Dialer{Dialer: dialer, DisableTFO: !options.TCPFastOpen},
+		udpListener:            listenConfig,
+		udpBindPort:            options.UDPBindPort,
+		bind4:                  bind4,
+		bind6:                  bind6,
+		sourceAddresses:        sourceAddresses,
 		netns:                  options.NetNs,
-		tcpFastOpen:            options.TCPFastOpen,
 		bindInterface:          bindInterface,
 		autoDetectBindFunc:     autoDetectBindFunc,
 		connectionManager:      connectionManager,
@@ -297,7 +284,9 @@ func (d *DefaultDialer) DialContext(ctx context.Context, network string, address
 			} else if d.autoDetectBindFunc != nil || d.defaultNetworkStrategy {
 				iif, err := d.networkManager.InterfaceFinder().ByAddr(address.Addr)
 				if err != nil {
-					iif = d.networkManager.InterfaceMonitor().DefaultInterface()
+					if monitor := d.networkManager.InterfaceMonitor(); monitor != nil {
+						iif = monitor.DefaultInterface()
+					}
 				}
 				if iif != nil {
 					address.Addr = address.Addr.WithZone(strconv.Itoa(iif.Index))
@@ -305,24 +294,69 @@ func (d *DefaultDialer) DialContext(ctx context.Context, network string, address
 			}
 		}
 		conn, err := listener.ListenNetworkNamespace[net.Conn](ctx, d.netns, func() (net.Conn, error) {
-			switch N.NetworkName(network) {
-			case N.NetworkUDP:
-				if !address.IsIPv6() {
-					return d.udpDialer4.DialContext(ctx, network, address.String())
-				} else {
-					return d.udpDialer6.DialContext(ctx, network, address.String())
-				}
+			networkName := N.NetworkName(network)
+			dialer, err := d.dialerFor(networkName, address.IsIPv6())
+			if err != nil {
+				return nil, err
 			}
-			if !address.IsIPv6() {
-				return DialSlowContext(&d.dialer4, ctx, d.netns, network, address)
-			} else {
-				return DialSlowContext(&d.dialer6, ctx, d.netns, network, address)
+			if networkName == N.NetworkTCP && !dialer.DisableTFO {
+				return d.newSlowOpenConn(ctx, network, address), nil
 			}
+			if networkName == N.NetworkTCP || networkName == N.NetworkUDP {
+				return dialer.Dialer.DialContext(ctx, network, address.String())
+			}
+			return dialer.Dialer.DialContext(ctx, network, address.AddrString())
 		})
 		return d.trackConn(ctx, address, conn, err)
 	} else {
 		return d.DialParallelNetwork(ctx, network, address, nil, nil, 0)
 	}
+}
+
+func (d *DefaultDialer) localAddress(ipv6 bool, port uint16) (M.Socksaddr, error) {
+	bind := d.bind4
+	if ipv6 {
+		bind = d.bind6
+	}
+	addr := bind.Addr
+	if bind.Prefix.IsValid() {
+		var err error
+		addr, err = d.sourceAddresses.Lookup(bind.Prefix, d.bindInterface)
+		if err != nil {
+			return M.Socksaddr{}, err
+		}
+	} else if !addr.IsValid() && port != 0 {
+		if ipv6 {
+			addr = netip.IPv6Unspecified()
+		} else {
+			addr = netip.IPv4Unspecified()
+		}
+	}
+	return M.SocksaddrFrom(addr, port), nil
+}
+
+func (d *DefaultDialer) dialerFor(network string, ipv6 bool) (*tfo.Dialer, error) {
+	var port uint16
+	if network == N.NetworkUDP {
+		port = d.udpBindPort
+	}
+	local, err := d.localAddress(ipv6, port)
+	if err != nil {
+		return nil, err
+	}
+	if !local.IsValid() {
+		return &d.dialer, nil
+	}
+	dialer := d.dialer
+	switch network {
+	case N.NetworkTCP:
+		dialer.LocalAddr = local.TCPAddr()
+	case N.NetworkUDP:
+		dialer.LocalAddr = local.UDPAddr()
+	default:
+		dialer.LocalAddr = local.IPAddr()
+	}
+	return &dialer, nil
 }
 
 func isLinkScoped(addr netip.Addr) bool {
@@ -342,16 +376,14 @@ func (d *DefaultDialer) DialParallelNetwork(ctx context.Context, network string,
 		fallbackDelay = d.networkFallbackDelay
 	}
 	if strategy == nil {
-		if d.tcpFastOpen {
+		if !d.dialer.DisableTFO {
 			return N.DialSerial(ctx, d, network, destination, destinationAddresses)
 		}
 		return N.DialParallel(ctx, d, network, destination, destinationAddresses, destinationAddresses[0].Is6(), fallbackDelay)
 	}
-	var dialer net.Dialer
-	if N.NetworkName(network) == N.NetworkTCP {
-		dialer = d.dialer4.Dialer
-	} else {
-		dialer = d.udpDialer4
+	dialer := d.dialer.Dialer
+	if N.NetworkName(network) == N.NetworkUDP && d.udpBindPort != 0 {
+		dialer.LocalAddr = &net.UDPAddr{Port: int(d.udpBindPort)}
 	}
 	fastFallback := time.Since(d.networkLastFallback.Load()) < C.TCPTimeout
 	var (
@@ -391,13 +423,19 @@ func (d *DefaultDialer) ListenPacket(ctx context.Context, destination M.Socksadd
 					return d.autoDetectBindFunc(network, address, conn)
 				})
 			}
-			if destination.IsIPv6() {
-				return listenConfig.ListenPacket(ctx, N.NetworkUDP, d.udpAddr6)
-			} else if destination.IsIPv4() && !destination.Addr.IsUnspecified() {
-				return listenConfig.ListenPacket(ctx, N.NetworkUDP+"4", d.udpAddr4)
-			} else {
-				return listenConfig.ListenPacket(ctx, N.NetworkUDP, d.udpAddr4)
+			local, err := d.localAddress(destination.IsIPv6(), d.udpBindPort)
+			if err != nil {
+				return nil, err
 			}
+			var address string
+			if local.IsValid() {
+				address = local.String()
+			}
+			network := N.NetworkUDP
+			if destination.IsIPv4() && !destination.Addr.IsUnspecified() {
+				network += "4"
+			}
+			return listenConfig.ListenPacket(ctx, network, address)
 		})
 		return d.trackPacketConn(ctx, destination, packetConn, err)
 	} else {
@@ -406,18 +444,22 @@ func (d *DefaultDialer) ListenPacket(ctx context.Context, destination M.Socksadd
 }
 
 func (d *DefaultDialer) ICMPControl() control.Func {
+	return control.Append(d.dialer.Control, d.interfaceControl(new(*control.Interface)))
+}
+
+func (d *DefaultDialer) interfaceControl(selected **control.Interface) control.Func {
 	if d.networkStrategy == nil || d.defaultNetworkStrategy && len(d.networkType) == 0 {
-		return d.dialer4.Control
+		return nil
 	}
-	interfaceControl := d.serialInterfaceControl(*d.networkStrategy)
-	return control.Append(d.dialer4.Control, func(network, address string, conn syscall.RawConn) error {
+	interfaceControl := d.serialInterfaceControl(*d.networkStrategy, selected)
+	return func(network, address string, conn syscall.RawConn) error {
 		err := interfaceControl(network, address, conn)
 		// bind interface failed on legacy xiaomi systems
 		if d.defaultNetworkStrategy && errors.Is(err, syscall.EPERM) {
 			return nil
 		}
 		return err
-	})
+	}
 }
 
 func (d *DefaultDialer) ListenSerialNetworkPacket(ctx context.Context, destination M.Socksaddr, destinationAddresses []netip.Addr, strategy *C.NetworkStrategy) (net.PacketConn, netip.Addr, error) {
@@ -449,7 +491,7 @@ func (d *DefaultDialer) listenSerialInterfacePacket(ctx context.Context, destina
 		network += "4"
 	}
 	listenConfig := d.udpListener
-	listenConfig.Control = control.Append(listenConfig.Control, d.serialInterfaceControl(*strategy))
+	listenConfig.Control = control.Append(listenConfig.Control, d.serialInterfaceControl(*strategy, new(*control.Interface)))
 	packetConn, err := listenConfig.ListenPacket(ctx, network, "")
 	if err != nil {
 		// bind interface failed on legacy xiaomi systems
@@ -463,13 +505,65 @@ func (d *DefaultDialer) listenSerialInterfacePacket(ctx context.Context, destina
 	return d.trackPacketConn(ctx, destination, packetConn, nil)
 }
 
-func (d *DefaultDialer) UDPListenerControl() (control.Func, bool) {
-	egressEnabled := d.autoDetectBindFunc != nil && d.netns == ""
+func (d *DefaultDialer) UDPListenerControl() control.Func {
 	listenerControl := d.udpListener.Control
-	if egressEnabled && d.networkManager.AutoRedirectOutputMark() == 0 {
+	if d.autoDetectBindFunc != nil && d.netns == "" && d.networkManager.AutoRedirectOutputMark() == 0 {
 		listenerControl = control.Append(listenerControl, d.autoDetectBindFunc)
 	}
-	return listenerControl, egressEnabled
+	return listenerControl
+}
+
+func (d *DefaultDialer) OpenUDP(ctx context.Context, network string, open func(bindAddress netip.Addr, control control.Func) error) (*control.Interface, error) {
+	return listener.ListenNetworkNamespace(ctx, d.netns, func() (*control.Interface, error) {
+		local, err := d.localAddress(network == N.NetworkUDP+"6", 0)
+		if err != nil {
+			return nil, err
+		}
+		var selected *control.Interface
+		interfaceControl := d.interfaceControl(&selected)
+		listenerControl := d.udpListener.Control
+		if d.autoDetectBindFunc != nil && d.networkManager.AutoRedirectOutputMark() == 0 {
+			listenerControl = control.Append(listenerControl, d.networkManager.AutoDetectInterfaceFunc(&selected))
+		}
+		listenerControl = control.Append(listenerControl, interfaceControl)
+		err = open(local.Addr, listenerControl)
+		if interfaceControl != nil && E.IsMulti(err, syscall.ENODEV, syscall.ENXIO, syscall.ENETDOWN, syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.EADDRNOTAVAIL) {
+			updateErr := d.networkManager.UpdateInterfaces()
+			if updateErr != nil {
+				return nil, E.Errors(err, updateErr)
+			}
+			selected = nil
+			err = open(local.Addr, listenerControl)
+		}
+		return selected, err
+	})
+}
+
+func (d *DefaultDialer) NewUDPListenerConn(logger logger.Logger, network string, conn *net.UDPConn) net.PacketConn {
+	if d.autoDetectBindFunc == nil || d.networkManager.InterfaceMonitor() == nil || d.netns != "" {
+		return conn
+	}
+	return tun.NewUDPEgressConn(conn, d.udpEgressOptions(network, logger))
+}
+
+func (d *DefaultDialer) WatchUDPEgress(network string, logger logger.Logger, add func(interfaceIndex int, prefix netip.Prefix, control control.Func) (remove func(), err error)) (stop func()) {
+	if d.autoDetectBindFunc == nil || d.networkManager.InterfaceMonitor() == nil || d.netns != "" {
+		return nil
+	}
+	return tun.WatchUDPEgress(d.udpEgressOptions(network, logger), add)
+}
+
+func (d *DefaultDialer) udpEgressOptions(network string, logger logger.Logger) tun.UDPEgressOptions {
+	return tun.UDPEgressOptions{
+		Logger:           logger,
+		Network:          network,
+		Control:          d.udpListener.Control,
+		InterfaceFinder:  d.networkManager.InterfaceFinder(),
+		InterfaceMonitor: d.networkManager.InterfaceMonitor(),
+		IsExempt: func() bool {
+			return d.networkManager.AutoRedirectOutputMark() != 0
+		},
+	}
 }
 
 func (d *DefaultDialer) trackConn(ctx context.Context, destination M.Socksaddr, conn net.Conn, err error) (net.Conn, error) {
@@ -572,8 +666,8 @@ func (d *DefaultDialer) dialAttribution(ctx context.Context, destination M.Socks
 			ProcessID:    metadata.ProcessInfo.ProcessID,
 			UserID:       metadata.ProcessInfo.UserId,
 			UserName:     metadata.ProcessInfo.UserName,
-			ProcessPath:  metadata.ProcessInfo.ProcessPath,
-			PackageNames: metadata.ProcessInfo.AndroidPackageNames,
+			ProcessPaths: metadata.ProcessInfo.ProcessPaths,
+			PackageNames: metadata.ProcessInfo.PackageNames,
 		}
 	}
 	attribution.Rule = metadata.RouteRule

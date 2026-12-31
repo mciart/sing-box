@@ -197,7 +197,7 @@ func (s *platformInterfaceStub) ReadSystemSSHHostKey() ([]byte, error) {
 	return nil, os.ErrInvalid
 }
 
-func (s *platformInterfaceStub) TailscaleHostname() string {
+func (s *platformInterfaceStub) DeviceHostname() string {
 	return ""
 }
 
@@ -206,6 +206,14 @@ func (s *platformInterfaceStub) UsePlatformBridge() bool {
 }
 
 func (s *platformInterfaceStub) CreateBridge(options adapter.BridgeOptions) (adapter.BridgeSession, error) {
+	return nil, os.ErrInvalid
+}
+
+func (s *platformInterfaceStub) UsePlatformAutoRedirect() bool {
+	return false
+}
+
+func (s *platformInterfaceStub) CreateAutoRedirect(options adapter.AutoRedirectOptions) (adapter.AutoRedirectSession, error) {
 	return nil, os.ErrInvalid
 }
 
@@ -257,27 +265,27 @@ func (s *interfaceMonitorStub) MyInterfaces() []string {
 	return nil
 }
 
-func GenerateConfigSchema() (*StringBox, error) {
+func GenerateConfigSchema() (string, error) {
 	content, err := schema.Generate(baseContext(nil), reflect.TypeFor[option.Options]())
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	return wrapString(string(content)), nil
+	return string(content), nil
 }
 
-func FormatConfig(configContent string) (*StringBox, error) {
+func FormatConfig(configContent string) (string, error) {
 	options, err := parseConfig(baseContext(nil), configContent)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	var buffer bytes.Buffer
 	encoder := json.NewEncoder(&buffer)
 	encoder.SetIndent("", "  ")
 	err = encoder.Encode(options)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	return wrapString(buffer.String()), nil
+	return buffer.String(), nil
 }
 
 func HasTunInbound(configContent string) (bool, error) {

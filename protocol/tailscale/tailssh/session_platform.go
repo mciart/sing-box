@@ -1,13 +1,14 @@
-//go:build with_gvisor && !windows
+//go:build with_tailscale && !windows
 
 package tailssh
 
 import (
 	"os"
+	"sync"
 	"syscall"
 
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing/common"
+	E "github.com/sagernet/sing/common/exceptions"
 )
 
 type platformShellBackend struct {
@@ -27,9 +28,11 @@ func (b *platformShellBackend) OpenSession(request shellRequest) (shellSession, 
 	syscall.CloseOnExec(dupFd)
 	master := os.NewFile(uintptr(dupFd), "pty-master")
 	shellSession := &platformShellSession{
-		session: session,
-		master:  master,
-		isPty:   request.Term != "",
+		session:      session,
+		waitExit:     sync.OnceValues(session.WaitExit),
+		closeSession: sync.OnceValue(session.Close),
+		master:       master,
+		isPty:        request.Term != "",
 	}
 	if stderrFD := session.StderrFD(); stderrFD >= 0 {
 		fd, err := syscall.Dup(int(stderrFD))
@@ -51,10 +54,12 @@ func (b *platformShellBackend) Close() error {
 }
 
 type platformShellSession struct {
-	session adapter.ShellSession
-	master  *os.File
-	stderr  *os.File
-	isPty   bool
+	session      adapter.ShellSession
+	waitExit     func() (int32, error)
+	closeSession func() error
+	master       *os.File
+	stderr       *os.File
+	isPty        bool
 }
 
 func (s *platformShellSession) Read(p []byte) (int, error) {
@@ -73,7 +78,23 @@ func (s *platformShellSession) Close() error {
 	if s.stderr != nil {
 		s.stderr.Close()
 	}
-	return common.Close(s.master, s.session)
+	return E.Errors(s.master.Close(), s.closeSession())
+}
+
+func (s *platformShellSession) Hangup() error {
+	if s.isPty {
+		s.session.Signal(int32(syscall.SIGHUP))
+	} else {
+		syscall.Shutdown(int(s.master.Fd()), syscall.SHUT_RDWR)
+	}
+	go func() {
+		s.waitExit()
+		s.closeSession()
+	}()
+	if s.stderr != nil {
+		s.stderr.Close()
+	}
+	return s.master.Close()
 }
 
 func (s *platformShellSession) CloseWrite() error {
@@ -100,8 +121,12 @@ func (s *platformShellSession) Signal(sig int) error {
 	return s.session.Signal(int32(sig))
 }
 
+func (s *platformShellSession) Kill() error {
+	return s.closeSession()
+}
+
 func (s *platformShellSession) Wait() (uint32, error) {
-	exitStatus, err := s.session.WaitExit()
+	exitStatus, err := s.waitExit()
 	if err != nil {
 		return 0, err
 	}
